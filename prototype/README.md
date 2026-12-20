@@ -56,4 +56,4 @@ python3 prototype/tools/swift-coverage.py "$(swift test --package-path prototype
 xcodebuild -project prototype/PersonalRadioPrototype.xcodeproj -scheme PersonalRadioPrototype -showdestinations
 ```
 
-Select an installed iPhone in Xcode and choose Product → Test to run the UI suite. Start by measuring untested lines per file; add tests for meaningful failure paths, and set a non-regression floor from a verified run, not a guessed percentage.
+Select an installed iPhone in Xcode and choose Product → Test to run the UI suite. The initial non-regression floors are 84.5% for SwiftPM production lines and 82% for the Python tool report (statements and branches combined). Raise them as meaningful scenarios are covered. The UI report is tracked separately; smoke-test coverage is not an end-to-end threshold.

@@ -34,7 +34,7 @@ jobs:
           swift test --package-path prototype --disable-xctest --enable-code-coverage
           coverage_path=$(swift test --package-path prototype --show-codecov-path)
           cp "$coverage_path" "$RUNNER_TEMP/radio-coverage/swift.json"
-          python3 prototype/tools/swift-coverage.py "$coverage_path" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 prototype/tools/swift-coverage.py "$coverage_path" --minimum 84.5 | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Run Python unit and integration tests with branch coverage
         run: |
@@ -46,12 +46,11 @@ jobs:
           python3 -B -m coverage run --branch --source="$src" -m unittest discover -s services/cornwall-roadworks -v
           python3 -B -m coverage run --branch --append --source="$src" -m unittest discover -s prototype/tools/tests -v
           python3 -m coverage json --include="$include" -o "$RUNNER_TEMP/radio-coverage/python.json"
-          {
-            echo '### Python statement and branch coverage'
-            echo '```'
-            python3 -m coverage report --include="$include" --show-missing
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo '### Python statement and branch coverage' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python3 -m coverage report --include="$include" --show-missing --fail-under=82 \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
