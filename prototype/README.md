@@ -41,3 +41,19 @@ Open `PersonalRadioPrototype.xcodeproj` in full Xcode. Select the **PersonalRadi
 The sample demo ships longer bundled clips for listening. The [feasibility demo test report](UI-Test-Report.md) records the original demo checks.
 
 A signed build on the target iPhone and car is still needed to verify locked playback, interruptions and CarPlay controls. Live news and Cornwall coverage remain pilot milestones. The bundled music is original synthesis. The bundled speech clips use the installed macOS Daniel voice for this personal, non-commercial demo. [Apple macOS licence](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf#page=3)
+
+## Pull request checks and coverage
+
+Pull requests targeting `dev` and pushes to feature branches, `V1`, or `dev` run the core unit and integration tests, verify the signed Mac build and bundled audio, and run offline iPhone Simulator UI smoke tests. The PR summary reports SwiftPM production line coverage, Python coverage (including branches) and iOS app-target line coverage separately. Download `core-coverage` for the raw reports and `ios-test-results` for the simulator result bundle and app coverage. SwiftPM excludes the SwiftUI app and view; the simulator report includes them. Do not sum or average those percentages. The signed iPhone, lock screen, real CarPlay, and live provider checks are still manual.
+
+The Mac preview ZIP is attached to successful `V1` and `dev` push runs (not published or deployed). It is ad-hoc signed, not notarized, and not a production release.
+
+Local tests (full Xcode required for Swift Testing and the simulator):
+
+```sh
+swift test --package-path prototype --disable-xctest --enable-code-coverage
+python3 prototype/tools/swift-coverage.py "$(swift test --package-path prototype --show-codecov-path)"
+xcodebuild -project prototype/PersonalRadioPrototype.xcodeproj -scheme PersonalRadioPrototype -showdestinations
+```
+
+Select an installed iPhone in Xcode and choose Product → Test to run the UI suite. The initial non-regression floors are 84.5% for SwiftPM production lines and 82% for the Python tool report (statements and branches combined). Raise them as meaningful scenarios are covered. The UI report is tracked separately; smoke-test coverage is not an end-to-end threshold.
