@@ -176,6 +176,61 @@ struct DemoScheduleTests {
                     isComplete: complete, audio: .fixture("news"))
     }
 
+    @Test func queuedTravelRevalidatesAfterNewsAndSuppressesExpiredOrStoppedReports() throws {
+        let provider = MutableTravelProvider()
+        let start = travel(version: 1, state: .started, at: time(30), expiry: time(330))
+        provider.value = .available([start])
+        var schedule = DemoSchedule(roadworksProvider: provider, boundaryClock: { _, now, _ in now })
+        let boundary = schedule.afterTrack(0, at: time(60), scenario: .standard,
+                                           newsEnabled: true, worksEnabled: true)
+        #expect(boundary.decisions == [.newsReady, .roadworksReady])
+        let queued = try #require(boundary.roadworksEvent)
+        #expect(schedule.canStartTravel(queued, at: time(100), scenario: .standard))
+        // 4:40 intact bulletin: travel was fresh at 10:01, not at 10:05:40.
+        #expect(!schedule.canStartTravel(queued, at: time(340), scenario: .standard))
+        let stopped = travel(version: 2, state: .stopped, at: time(120), expiry: time(420))
+        provider.value = .available([stopped, start, start])
+        #expect(!schedule.canStartTravel(queued, at: time(150), scenario: .standard))
+        provider.value = .unavailable
+        #expect(!schedule.canStartTravel(queued, at: time(160), scenario: .standard))
+    }
+
+    @Test func travelDeduplicatesOrdersVersionsAndRespectsInsertionInterval() throws {
+        let provider = MutableTravelProvider()
+        let start = travel(version: 1, state: .started, at: time(30), expiry: time(900))
+        provider.value = .available([start, start])
+        var schedule = DemoSchedule(roadworksProvider: provider, boundaryClock: { _, now, _ in now })
+        let boundary = schedule.afterTrack(0, at: time(60), scenario: .standard,
+                                           newsEnabled: false, worksEnabled: true)
+        #expect(boundary.roadworksEvent == start)
+        schedule.recordTravelStart(at: time(100))
+        let change = travel(version: 2, state: .changed, at: time(110), expiry: time(900))
+        provider.value = .available([change, start, change])
+        let tooEarly = schedule.afterTrack(1, at: time(399), scenario: .standard,
+                                           newsEnabled: false, worksEnabled: true)
+        #expect(tooEarly.roadworksEvent == nil)
+        let ready = schedule.afterTrack(2, at: time(400), scenario: .standard,
+                                        newsEnabled: false, worksEnabled: true)
+        #expect(ready.roadworksEvent == change)
+        let stop = travel(version: 3, state: .cancelled, at: time(405), expiry: time(900))
+        provider.value = .available([stop, start, change])
+        #expect(!schedule.canStartTravel(change, at: time(406), scenario: .standard))
+        #expect(schedule.afterTrack(3, at: time(420), scenario: .standard,
+                                    newsEnabled: false, worksEnabled: true).decisions == [.roadReopened])
+        provider.value = .unavailable
+        #expect(schedule.afterTrack(4, at: time(440), scenario: .standard,
+                                    newsEnabled: false, worksEnabled: true).decisions == [.roadworksUnavailable])
+        provider.value = .available([])
+        #expect(schedule.afterTrack(5, at: time(450), scenario: .standard,
+                                    newsEnabled: false, worksEnabled: true).decisions.isEmpty)
+    }
+
+    private func travel(version: Int, state: RoadworksState, at time: Date, expiry: Date) -> RoadworksEvent {
+        RoadworksEvent(key: RoadworksKey(id: "mock-permit", version: version), state: state,
+                       actualAt: time, reportedAt: time, receivedAt: time, expiresAt: expiry,
+                       sourceName: "Fixture works", audio: .fixture("travel"))
+    }
+
     private func time(_ secondsAfterHour: TimeInterval) -> Date {
         DemoSchedule.bulletinHour.addingTimeInterval(secondsAfterHour)
     }
@@ -184,4 +239,9 @@ struct DemoScheduleTests {
 private final class MutableNewsProvider: HourlyNewsProvider {
     var value: NewsFeedSnapshot = .unavailable
     func snapshot(at time: Date) -> NewsFeedSnapshot { value }
+}
+
+private final class MutableTravelProvider: RoadworksProvider {
+    var value: RoadworksSnapshot = .unavailable
+    func snapshot(at time: Date) -> RoadworksSnapshot { value }
 }

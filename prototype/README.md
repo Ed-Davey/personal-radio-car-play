@@ -34,6 +34,8 @@ The Sample demo uses an offline mock music provider with stable track IDs, match
 
 The two source switches can disable news or roadworks. Skip a song to advance to the next song’s introduction. Skip during an intro or report to return directly to music.
 
+The mock travel feed emits versioned start/change/stop events with source, actual, report, receipt and expiry times. The shared scheduler revalidates a queued report before playback, including after an intervening bulletin, suppressing cancelled, expired and duplicate reports rather than claiming a road is clear.
+
 ## Try on iPhone
 
 Open `PersonalRadioPrototype.xcodeproj` in full Xcode. Select the **PersonalRadioPrototype** target, set a unique bundle identifier if needed, and choose your development team under **Signing & Capabilities**. Select a connected iPhone running iOS 17 or later and Run. The target declares background audio and uses system Now Playing. With the car parked, start on the iPhone, lock it, then check the car’s Now Playing screen and buttons. The project has no dedicated CarPlay tile.
