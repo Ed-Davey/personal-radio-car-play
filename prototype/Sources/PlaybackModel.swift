@@ -41,6 +41,8 @@ enum AudioSource: Equatable {
     case fixture(String)
     case file(URL)
     case speech(String)
+    /// Opaque track handled by the selected music transport; never a file URL.
+    case providerTrack
 }
 
 struct SessionTrack: Identifiable, Equatable {
@@ -49,11 +51,22 @@ struct SessionTrack: Identifiable, Equatable {
     let artist: String?
     let source: AudioSource
     let introduction: AudioSource
+    let catalogDuration: TimeInterval?
+
+    init(id: String, title: String, artist: String?, source: AudioSource,
+         introduction: AudioSource, catalogDuration: TimeInterval? = nil) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.source = source
+        self.introduction = introduction
+        self.catalogDuration = catalogDuration
+    }
 }
 
 /// A source supplies an ordered snapshot of app-playable tracks and introductions.
 /// PlaybackModel owns progression, pause/skip and completion events, not the provider.
-/// Remote subscription players are deliberately not represented by this local-file contract.
+/// A provider-owned transport can supply an opaque track instead of a local audio file.
 protocol SessionMusicProvider {
     @MainActor func tracks() -> [SessionTrack]
 }
@@ -82,9 +95,31 @@ struct LocalPlaylistMusicProvider: SessionMusicProvider {
             let artist = track.artist.map { ", by \($0)" } ?? ""
             return SessionTrack(id: track.id.uuidString, title: track.title, artist: track.artist,
                                 source: .file(playlist.audioURL(for: track)),
-                                introduction: .speech("Up next, \(track.title)\(artist)."))
+                                introduction: .speech("Up next, \(track.title)\(artist)."), catalogDuration: track.duration)
         }
     }
+}
+
+/// One prepared item, not a provider queue: the coordinator alone chooses the next item.
+enum TransportCompletion {
+    case naturalEnd
+    case failed
+}
+
+/// Completion is asynchronous on the main actor. Pause and stop must never report a
+/// natural end. A provider may internally own its player without exposing audio bytes.
+@MainActor
+protocol ItemTransport: AnyObject {
+    var trackID: String? { get }
+    var duration: TimeInterval { get }
+    var currentTime: TimeInterval { get }
+    var isPlaying: Bool { get }
+    var volume: Float { get set }
+    var onCompletion: (@MainActor (String?, TransportCompletion) -> Void)? { get set }
+    func prepare()
+    func play() -> Bool
+    func pause()
+    func stop()
 }
 
 private struct AudioSegment {
@@ -107,6 +142,45 @@ private final class AudioCompletion: NSObject, AVAudioPlayerDelegate {
 
     func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
         complete(false)
+    }
+}
+
+/// The ordinary bundled and local-file transport wraps AVAudioPlayer. A future
+/// provider transport can implement the same item lifecycle with its own player.
+@MainActor
+private final class FileItemTransport: ItemTransport {
+    let trackID: String?
+    private let audio: AVAudioPlayer
+    private var delegate: AudioCompletion?
+    var onCompletion: (@MainActor (String?, TransportCompletion) -> Void)?
+
+    init(audio: AVAudioPlayer, trackID: String?) {
+        self.audio = audio
+        self.trackID = trackID
+        let completion = AudioCompletion { [weak self] success in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.onCompletion?(self.trackID, success ? .naturalEnd : .failed)
+            }
+        }
+        delegate = completion
+        audio.delegate = completion
+    }
+
+    var duration: TimeInterval { audio.duration }
+    var currentTime: TimeInterval { audio.currentTime }
+    var isPlaying: Bool { audio.isPlaying }
+    var volume: Float {
+        get { audio.volume }
+        set { audio.volume = newValue }
+    }
+    func prepare() { _ = audio.prepareToPlay() }
+    func play() -> Bool { audio.play() }
+    func pause() { audio.pause() }
+    func stop() {
+        audio.delegate = nil
+        delegate = nil
+        audio.stop()
     }
 }
 
@@ -247,11 +321,11 @@ struct DemoSchedule {
     @ObservationIgnored private let mockMusicProvider: any SessionMusicProvider
     @ObservationIgnored private let bundle: Bundle
     @ObservationIgnored private let makePlayer: @MainActor (URL) throws -> AVAudioPlayer
-    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private let makeMusicTransport: (@MainActor (SessionTrack) throws -> any ItemTransport)?
+    @ObservationIgnored private var player: (any ItemTransport)?
     @ObservationIgnored private var progressTimer: Timer?
     @ObservationIgnored private var audioStart = DemoSchedule.startTime
     @ObservationIgnored private var playerID: UUID?
-    @ObservationIgnored private var delegate: AudioCompletion?
     @ObservationIgnored private var speaker: AVSpeechSynthesizer?
     @ObservationIgnored private var speechDelegate: SpeechCompletion?
     @ObservationIgnored private var speechDeadline: Task<Void, Never>?
@@ -270,11 +344,13 @@ struct DemoSchedule {
         mode: ListeningMode = .demo,
         playlistDirectory: URL? = nil,
         mockMusicProvider: any SessionMusicProvider = MockMusicProvider(),
+        makeMusicTransport: (@MainActor (SessionTrack) throws -> any ItemTransport)? = nil,
         makePlayer: @escaping @MainActor (URL) throws -> AVAudioPlayer = { try AVAudioPlayer(contentsOf: $0) }
     ) {
         bundle = resourceBundle
         self.makePlayer = makePlayer
         self.mockMusicProvider = mockMusicProvider
+        self.makeMusicTransport = makeMusicTransport
         self.mode = mode
         do {
             playlist = try LocalPlaylist(directory: playlistDirectory)
@@ -418,8 +494,8 @@ struct DemoSchedule {
                 else { publishNowPlaying() }
                 return
             }
-            guard let url = audioURL(for: segment.source),
-                  let next = try? makePlayer(url), next.duration.isFinite, next.duration > 0 else {
+            let song = segment.kind == .track ? sessionTracks[trackIndex] : nil
+            guard let next = transport(for: segment, song: song) else {
                 recordAssetError("Missing or invalid audio for \(segment.title).")
                 if segment.kind == .track {
                     completeSession(failed: true)
@@ -427,14 +503,27 @@ struct DemoSchedule {
                 }
                 continue
             }
-            let identity = UUID()
-            let completion = AudioCompletion { [weak self] success in
-                Task { @MainActor [weak self] in self?.finished(identity, success: success) }
+            guard next.trackID == song?.id, next.duration.isFinite, next.duration > 0 else {
+                next.onCompletion = nil
+                next.stop()
+                recordAssetError("Invalid transport identity or duration for \(segment.title).")
+                if segment.kind == .track {
+                    completeSession(failed: true)
+                    return
+                }
+                continue
             }
-            next.delegate = completion
+            let identity = UUID()
+            let expectedTrack = song?.id
+            next.onCompletion = { [weak self] completedTrack, result in
+                guard completedTrack == expectedTrack else { return }
+                switch result {
+                case .naturalEnd: self?.finished(identity, success: true)
+                case .failed: self?.finished(identity, success: false)
+                }
+            }
             next.volume = mode == .demo ? Float(outputVolume) : 1
-            next.prepareToPlay()
-            delegate = completion
+            next.prepare()
             playerID = identity
             player = next
             prepareDisplay(for: segment)
@@ -449,13 +538,21 @@ struct DemoSchedule {
         completeSession()
     }
 
+    private func transport(for segment: AudioSegment, song: SessionTrack?) -> (any ItemTransport)? {
+        if mode == .demo, let song, let makeMusicTransport {
+            return try? makeMusicTransport(song)
+        }
+        guard let url = audioURL(for: segment.source), let audio = try? makePlayer(url) else { return nil }
+        return FileItemTransport(audio: audio, trackID: song?.id)
+    }
+
     private func audioURL(for source: AudioSource) -> URL? {
         switch source {
         case .fixture(let name):
             bundle.url(forResource: name, withExtension: "wav", subdirectory: "Audio")
                 ?? bundle.url(forResource: name, withExtension: "wav")
         case .file(let url): url
-        case .speech: nil
+        case .speech, .providerTrack: nil
         }
     }
 
@@ -506,7 +603,7 @@ struct DemoSchedule {
         }
     }
 
-    private func begin(_ source: AVAudioPlayer) {
+    private func begin(_ source: any ItemTransport) {
         let currentTime = source.currentTime
         guard source.play() else {
             recordAssetError(Self.outputError)
@@ -585,10 +682,9 @@ struct DemoSchedule {
 
     private func discardPlayer() {
         playerID = nil
-        player?.delegate = nil
+        player?.onCompletion = nil
         player?.stop()
         player = nil
-        delegate = nil
         speaker?.delegate = nil
         speaker?.stopSpeaking(at: .immediate)
         speaker = nil
