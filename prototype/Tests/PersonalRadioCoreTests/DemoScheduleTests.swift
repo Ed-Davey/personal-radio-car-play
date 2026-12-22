@@ -114,7 +114,74 @@ struct DemoScheduleTests {
         #expect(restarted.decisions == first.decisions)
     }
 
+    @Test func unavailableOrIncompleteNewsNeverBlocksMusicAndRecovers() {
+        let hour = DemoSchedule.bulletinHour
+        let provider = MutableNewsProvider()
+        var schedule = DemoSchedule(newsProvider: provider, boundaryClock: { _, time, _ in time })
+        let first = schedule.afterTrack(0, at: time(60), scenario: .standard,
+                                        newsEnabled: true, worksEnabled: false)
+        #expect(first.decisions == [.newsUnavailable])
+        #expect(first.newsEdition == nil)
+        provider.value = .available([edition(hour: hour, complete: false)])
+        let partial = schedule.afterTrack(1, at: time(90), scenario: .standard,
+                                          newsEnabled: true, worksEnabled: false)
+        #expect(partial.decisions == [.newsWaiting])
+        #expect(partial.newsEdition == nil)
+        let ready = edition(hour: hour, complete: true)
+        provider.value = .available([ready, ready])
+        let restored = schedule.afterTrack(2, at: time(120), scenario: .standard,
+                                           newsEnabled: true, worksEnabled: false)
+        #expect(restored.decisions == [.newsReady])
+        #expect(restored.newsEdition == ready)
+        #expect(schedule.afterTrack(3, at: time(180), scenario: .standard,
+                                    newsEnabled: true, worksEnabled: false).newsEdition == nil)
+    }
+
+    @Test func repeatedLocalAutumnHourUsesDistinctUTCSlots() {
+        let iso = ISO8601DateFormatter()
+        let firstHour = iso.date(from: "2026-10-25T00:00:00Z")!
+        let secondHour = firstHour.addingTimeInterval(3600)
+        let firstEdition = edition(hour: firstHour, complete: true)
+        let secondEdition = edition(hour: secondHour, complete: true)
+        #expect(firstEdition.slotLabel == secondEdition.slotLabel)
+        let provider = MutableNewsProvider()
+        provider.value = .available([firstEdition, secondEdition])
+        var schedule = DemoSchedule(newsProvider: provider, boundaryClock: { _, time, _ in time })
+        let first = schedule.afterTrack(0, at: firstHour.addingTimeInterval(60), scenario: .standard,
+                                        newsEnabled: true, worksEnabled: false)
+        #expect(first.newsEdition == firstEdition)
+        let repeatFirst = schedule.afterTrack(1, at: firstHour.addingTimeInterval(120), scenario: .standard,
+                                              newsEnabled: true, worksEnabled: false)
+        #expect(repeatFirst.newsEdition == nil)
+        let second = schedule.afterTrack(2, at: secondHour.addingTimeInterval(60), scenario: .standard,
+                                         newsEnabled: true, worksEnabled: false)
+        #expect(second.newsEdition == secondEdition)
+        #expect(firstEdition.slotStart != secondEdition.slotStart)
+    }
+
+    @Test func missingCurrentSlotDoesNotReplayAnEarlierEdition() {
+        let provider = MutableNewsProvider()
+        provider.value = .available([edition(hour: DemoSchedule.bulletinHour, complete: true)])
+        var schedule = DemoSchedule(newsProvider: provider, boundaryClock: { _, time, _ in time })
+        let nextHour = schedule.afterTrack(0, at: time(3660), scenario: .standard,
+                                           newsEnabled: true, worksEnabled: false)
+        #expect(nextHour.decisions == [.newsWaiting])
+        #expect(nextHour.newsEdition == nil)
+    }
+
+    private func edition(hour: Date, complete: Bool) -> NewsEdition {
+        NewsEdition(id: "fixture-\(hour.timeIntervalSince1970)", slotStart: hour,
+                    availableAt: hour.addingTimeInterval(30),
+                    expiresAt: hour.addingTimeInterval(900), sourceName: "Fixture news",
+                    isComplete: complete, audio: .fixture("news"))
+    }
+
     private func time(_ secondsAfterHour: TimeInterval) -> Date {
         DemoSchedule.bulletinHour.addingTimeInterval(secondsAfterHour)
     }
+}
+
+private final class MutableNewsProvider: HourlyNewsProvider {
+    var value: NewsFeedSnapshot = .unavailable
+    func snapshot(at time: Date) -> NewsFeedSnapshot { value }
 }

@@ -89,6 +89,60 @@ private final class SpeechCompletion: NSObject, AVSpeechSynthesizerDelegate {
     }
 }
 
+/// Normalised, complete audio editions from a provider's locally available cache.
+/// The coordinator selects episodes at song boundaries, not on provider timers.
+enum NewsAudioAsset: Equatable {
+    case fixture(String)
+    case file(URL)
+}
+
+struct NewsEdition: Equatable {
+    let id: String
+    let slotStart: Date
+    let availableAt: Date
+    let expiresAt: Date
+    let sourceName: String
+    let isComplete: Bool
+    let audio: NewsAudioAsset
+
+    static func slot(containing date: Date) -> Date {
+        Date(timeIntervalSince1970: floor(date.timeIntervalSince1970 / 3_600) * 3_600)
+    }
+
+    var slotLabel: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.timeZone = TimeZone(identifier: "Europe/London")
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: slotStart)
+    }
+}
+
+enum NewsFeedSnapshot: Equatable {
+    case available([NewsEdition])
+    case unavailable
+}
+
+protocol HourlyNewsProvider {
+    func snapshot(at time: Date) -> NewsFeedSnapshot
+}
+
+/// Offline, repeatable sample data; a real adapter will normalise its own feed
+/// into the same records after checking download integrity and source rights.
+struct MockHourlyNewsProvider: HourlyNewsProvider {
+    let scenario: PlaybackScenario
+
+    func snapshot(at time: Date) -> NewsFeedSnapshot {
+        let hour = DemoSchedule.bulletinHour
+        return .available([
+            NewsEdition(id: "sample-2026-11-18T10:00Z", slotStart: hour,
+                        availableAt: hour.addingTimeInterval(scenario == .lateNews ? 120 : 30),
+                        expiresAt: hour.addingTimeInterval(900),
+                        sourceName: "Sample bulletin", isComplete: true, audio: .fixture("news"))
+        ])
+    }
+}
+
 struct DemoSchedule {
     // 18 November 2026, 10:00 GMT. The demo advances to sample boundaries
     // so each scenario fits into one short listening session.
@@ -96,7 +150,7 @@ struct DemoSchedule {
     static let startTime = bulletinHour.addingTimeInterval(-30)
 
     enum Decision: Equatable {
-        case newsReady, newsWaiting, newsExpired
+        case newsReady, newsWaiting, newsExpired, newsUnavailable
         case roadworksReady, roadworksExpired, roadReopened
 
         var message: String {
@@ -104,6 +158,7 @@ struct DemoSchedule {
             case .newsReady: "Fresh bulletin queued at song boundary"
             case .newsWaiting: "Bulletin still loading. Music continues."
             case .newsExpired: "Hourly bulletin expired"
+            case .newsUnavailable: "News feed unavailable. Music continues."
             case .roadworksReady: "Fresh roadworks report queued"
             case .roadworksExpired: "Travel report expired"
             case .roadReopened: "Road reopened. Previous closure suppressed."
@@ -114,31 +169,61 @@ struct DemoSchedule {
     struct Boundary {
         let time: Date
         let decisions: [Decision]
+        let newsEdition: NewsEdition?
     }
 
-    private var handledNews = false
+    private let newsProvider: (any HourlyNewsProvider)?
+    private let boundaryClock: (Int, Date, PlaybackScenario) -> Date
+    private var handledNewsSlots: Set<Date> = []
+    private var loggedWaitingSlots: Set<Date> = []
+    private var loggedUnavailableSlots: Set<Date> = []
+
+    init(newsProvider: (any HourlyNewsProvider)? = nil,
+         boundaryClock: ((Int, Date, PlaybackScenario) -> Date)? = nil) {
+        self.newsProvider = newsProvider
+        self.boundaryClock = boundaryClock ?? Self.sampleBoundary
+    }
+
+    private static func sampleBoundary(index: Int, time: Date, scenario: PlaybackScenario) -> Date {
+        let minutes = scenario == .expired ? 16 + 4 * index : 1 + 4 * index
+        return max(time, bulletinHour.addingTimeInterval(Double(minutes * 60)))
+    }
     private var handledRoadworks = false
-    private var loggedLateNews = false
 
     mutating func afterTrack(
         _ index: Int, at time: Date, scenario: PlaybackScenario, newsEnabled: Bool, worksEnabled: Bool
     ) -> Boundary {
-        let minutes = scenario == .expired ? 16 + 4 * index : 1 + 4 * index
-        let boundaryTime = max(time, Self.bulletinHour.addingTimeInterval(Double(minutes * 60)))
+        let boundaryTime = max(time, boundaryClock(index, time, scenario))
         var decisions: [Decision] = []
+        var selectedNews: NewsEdition?
 
-        if newsEnabled && !handledNews {
-            let expiry = Self.bulletinHour.addingTimeInterval(15 * 60)
-            let available = Self.bulletinHour.addingTimeInterval(scenario == .lateNews ? 2 * 60 : 30)
-            if boundaryTime >= expiry {
-                handledNews = true
-                decisions.append(.newsExpired)
-            } else if boundaryTime >= available {
-                handledNews = true
-                decisions.append(.newsReady)
-            } else if !loggedLateNews {
-                loggedLateNews = true
-                decisions.append(.newsWaiting)
+        let slot = NewsEdition.slot(containing: boundaryTime)
+        if newsEnabled && !handledNewsSlots.contains(slot) {
+            let provider = newsProvider ?? MockHourlyNewsProvider(scenario: scenario)
+            switch provider.snapshot(at: boundaryTime) {
+            case .unavailable:
+                if loggedUnavailableSlots.insert(slot).inserted {
+                    decisions.append(.newsUnavailable)
+                }
+            case .available(let editions):
+                let candidates = editions.filter { $0.slotStart == slot }
+                // A complete, started download whose deadline has not arrived is
+                // eligible. Ignore records from other hour slots and duplicates.
+                if let ready = candidates.filter({
+                    $0.isComplete && $0.availableAt <= boundaryTime && boundaryTime < $0.expiresAt
+                }).sorted(by: {
+                    if $0.availableAt == $1.availableAt { return $0.id < $1.id }
+                    return $0.availableAt > $1.availableAt
+                }).first {
+                    handledNewsSlots.insert(slot)
+                    selectedNews = ready
+                    decisions.append(.newsReady)
+                } else if !candidates.isEmpty && candidates.allSatisfy({ boundaryTime >= $0.expiresAt }) {
+                    handledNewsSlots.insert(slot)
+                    decisions.append(.newsExpired)
+                } else if loggedWaitingSlots.insert(slot).inserted {
+                    decisions.append(.newsWaiting)
+                }
             }
         }
 
@@ -153,7 +238,7 @@ struct DemoSchedule {
                 decisions.append(.roadworksReady)
             }
         }
-        return Boundary(time: boundaryTime, decisions: decisions)
+        return Boundary(time: boundaryTime, decisions: decisions, newsEdition: selectedNews)
     }
 }
 
@@ -529,8 +614,15 @@ struct DemoSchedule {
         for decision in boundary.decisions {
             switch decision {
             case .newsReady:
-                segments.append(AudioSegment(kind: .news, title: "Hourly news bulletin",
-                                             subtitle: "Sample bulletin · 10:00 edition", source: .fixture("news")))
+                if let edition = boundary.newsEdition {
+                    let audio: AudioSource = switch edition.audio {
+                    case .fixture(let name): .fixture(name)
+                    case .file(let url): .file(url)
+                    }
+                    segments.append(AudioSegment(kind: .news, title: "Hourly news bulletin",
+                                                 subtitle: "\(edition.sourceName) · \(edition.slotLabel) edition",
+                                                 source: audio))
+                }
             case .roadworksReady:
                 segments.append(AudioSegment(kind: .travel, title: "Cornwall roadworks",
                                              subtitle: "Sample report · Lantern Cove", source: .fixture("travel")))

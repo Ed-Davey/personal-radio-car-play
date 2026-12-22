@@ -38,6 +38,8 @@ Open `PersonalRadioPrototype.xcodeproj` in full Xcode. Select the **PersonalRadi
 
 ## Verification and scope
 
+The mock news source supplies typed editions with UTC hour, complete/available/expiry timing, source attribution and an offline audio fixture. The boundary scheduler selects eligible editions using an injectable clock; unavailable, incomplete, duplicate and stale news never stops music. Two repeated autumn local hours use distinct UTC slots. A future news adapter can supply the same normalized records without changing the scheduler.
+
 The sample demo ships longer bundled clips for listening. The [feasibility demo test report](UI-Test-Report.md) records the original demo checks.
 
 A signed build on the target iPhone and car is still needed to verify locked playback, interruptions and CarPlay controls. Live news and Cornwall coverage remain pilot milestones. The bundled music is original synthesis. The bundled speech clips use the installed macOS Daniel voice for this personal, non-commercial demo. [Apple macOS licence](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf#page=3)
