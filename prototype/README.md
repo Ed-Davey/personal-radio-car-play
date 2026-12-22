@@ -30,6 +30,8 @@ Select **Sample demo** and choose a scenario. The simulated clock jumps to known
 | Road reopened | The updated road status suppresses the closure report. |
 | Car disconnect | During playback, choose **Simulate car disconnect**. The current item pauses and stays paused until you explicitly play again. |
 
+The Sample demo uses an offline mock music provider with stable track IDs, matching bundled audio and introductions. The local-file playlist uses the same track-provider contract and playback coordinator; a session snapshots the selected track order when it starts. Spotify remote controls remain separate. No live provider credentials are needed for the mock session.
+
 The two source switches can disable news or roadworks. Skip a song to advance to the next song’s introduction. Skip during an intro or report to return directly to music.
 
 ## Try on iPhone
