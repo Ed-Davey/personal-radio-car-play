@@ -87,6 +87,92 @@ struct PlaybackIntegrationTests {
         #expect(model.currentKind == .idle)
     }
 
+    @Test("Provider-owned items finish whole songs, hold during spoken inserts and preserve identity")
+    func providerOwnedTransportSequence() async throws {
+        let catalog = MutableMusicProvider()
+        catalog.items = [
+            SessionTrack(id: "catalog-a", title: "Song A", artist: "Fixture artist",
+                         source: .providerTrack, introduction: .fixture("intro-1"), catalogDuration: 30),
+            SessionTrack(id: "catalog-b", title: "Song B", artist: nil,
+                         source: .providerTrack, introduction: .fixture("intro-2"), catalogDuration: 40)
+        ]
+        let transport = ControlledMusicFactory()
+        let harness = try PlaybackHarness(musicProvider: catalog, makeMusicTransport: transport.make)
+        defer { harness.cleanUp() }
+        let model = harness.model
+
+        model.togglePlayback()
+        try await harness.finishCurrent(expecting: .track, title: "Song A")
+        let first = try #require(transport.current)
+        #expect(first.trackID == "catalog-a")
+        #expect(model.duration == 30)
+        #expect(first.isPlaying)
+        // Route pause is not completion; an erroneous callback during pause is ignored.
+        model.stopForRouteChange()
+        #expect(!first.isPlaying)
+        first.emit(.naturalEnd)
+        #expect(model.isPaused)
+        #expect(model.currentTitle == "Song A")
+        model.togglePlayback()
+        #expect(first.isPlaying)
+
+        // A wrong provider track ID and a catalogue reorder cannot change the session.
+        first.pause() // Simulate output ending but a mismatched completion identity.
+        first.emit(.naturalEnd, id: "catalog-b")
+        #expect(model.currentTitle == "Song A")
+        #expect(model.isPlaying)
+        #expect(first.play())
+        catalog.items.reverse()
+        let stale = try #require(first.onCompletion)
+        first.finish()
+        #expect(model.currentKind == .news)
+        #expect(!first.isPlaying)
+        #expect(transport.createdIDs == ["catalog-a"])
+        try await harness.finishCurrent(expecting: .travel, title: "Cornwall roadworks")
+        try await harness.finishCurrent(expecting: .announcement, title: "Introducing Song B")
+        try await harness.finishCurrent(expecting: .track, title: "Song B")
+        let second = try #require(transport.current)
+        #expect(second.trackID == "catalog-b")
+        #expect(transport.createdIDs == ["catalog-a", "catalog-b"])
+        #expect(model.duration == 40)
+        // Even when the new item has ceased playing, a discarded item's callback
+        // cannot end the new item; the generation token is checked as well.
+        second.pause()
+        stale("catalog-a", .failed)
+        #expect(model.currentTitle == "Song B")
+        #expect(model.assetError == nil)
+        second.finish()
+        #expect(model.currentTitle == "Session complete")
+        #expect(!model.isPlaying)
+    }
+
+    @Test("Provider transport manual skip is not a natural song ending, and a failure stops the session")
+    func providerOwnedTransportSkipAndFailure() async throws {
+        let catalog = MutableMusicProvider()
+        catalog.items = [
+            SessionTrack(id: "a", title: "First", artist: nil, source: .providerTrack,
+                         introduction: .fixture("intro-1"), catalogDuration: 12),
+            SessionTrack(id: "b", title: "Second", artist: nil, source: .providerTrack,
+                         introduction: .fixture("intro-2"), catalogDuration: 15)
+        ]
+        let transport = ControlledMusicFactory()
+        let harness = try PlaybackHarness(musicProvider: catalog, makeMusicTransport: transport.make)
+        defer { harness.cleanUp() }
+        let model = harness.model
+        model.togglePlayback()
+        try await harness.finishCurrent(expecting: .track, title: "First")
+
+        model.skip()
+        #expect(model.currentTitle == "Introducing Second")
+        #expect(transport.createdIDs == ["a"])
+        try await harness.finishCurrent(expecting: .track, title: "Second")
+        let second = try #require(transport.current)
+        second.finish(result: .failed)
+        #expect(model.currentTitle == "Playback stopped")
+        #expect(model.assetError == "Playback failed for Second.")
+        #expect(!model.isPlaying)
+    }
+
     @Test("Selecting Spotify stops local playback and leaves it stopped")
     func spotifyModeReleasesLocalPlayback() throws {
         let harness = try PlaybackHarness()
@@ -279,7 +365,8 @@ private struct PlaybackHarness {
     let players: ControlledPlayerFactory
     private let fixture: TestAudioFixture
 
-    init(omitting: Set<String> = []) throws {
+    init(omitting: Set<String> = [], musicProvider: any SessionMusicProvider = MockMusicProvider(),
+         makeMusicTransport: (@MainActor (SessionTrack) throws -> any ItemTransport)? = nil) throws {
         let fixture = try TestAudioFixture()
         do {
             let bundleURL = fixture.directory.appendingPathComponent("PlaybackFixtures.bundle")
@@ -308,6 +395,8 @@ private struct PlaybackHarness {
             model = PlaybackModel(
                 resourceBundle: bundle,
                 playlistDirectory: fixture.playlistDirectory,
+                mockMusicProvider: musicProvider,
+                makeMusicTransport: makeMusicTransport,
                 makePlayer: players.makePlayer
             )
         } catch {
@@ -381,4 +470,45 @@ private final class ControlledAudioPlayer: AVAudioPlayer {
 private final class MutableMusicProvider: SessionMusicProvider {
     var items: [SessionTrack] = []
     func tracks() -> [SessionTrack] { items }
+}
+
+@MainActor
+private final class ControlledMusicFactory {
+    private(set) var current: ControlledMusicItem?
+    private(set) var createdIDs: [String] = []
+
+    func make(_ track: SessionTrack) throws -> any ItemTransport {
+        let item = ControlledMusicItem(track: track)
+        createdIDs.append(track.id)
+        current = item
+        return item
+    }
+}
+
+@MainActor
+private final class ControlledMusicItem: ItemTransport {
+    let trackID: String?
+    let duration: TimeInterval
+    var currentTime: TimeInterval = 0
+    var isPlaying = false
+    var volume: Float = 1
+    var onCompletion: (@MainActor (String?, TransportCompletion) -> Void)?
+
+    init(track: SessionTrack) {
+        trackID = track.id
+        duration = track.catalogDuration ?? 10
+    }
+
+    func prepare() {}
+    func play() -> Bool { isPlaying = true; return true }
+    func pause() { isPlaying = false }
+    func stop() { isPlaying = false }
+
+    func emit(_ result: TransportCompletion, id: String? = nil) {
+        onCompletion?(id ?? trackID, result)
+    }
+    func finish(result: TransportCompletion = .naturalEnd) {
+        isPlaying = false
+        emit(result)
+    }
 }

@@ -32,6 +32,8 @@ Select **Sample demo** and choose a scenario. The simulated clock jumps to known
 
 The Sample demo uses an offline mock music provider with stable track IDs, matching bundled audio and introductions. The local-file playlist uses the same track-provider contract and playback coordinator; a session snapshots the selected track order when it starts. Spotify remote controls remain separate. No live provider credentials are needed for the mock session.
 
+The demo composition can substitute an item transport alongside its catalogue. A provider-owned track can be opaque (no local URL); it carries stable catalogue identity and optional advertised duration, while the prepared transport exposes the actual duration, pause/play/stop state and a natural-end or failure event. The coordinator validates the track ID and per-item generation before moving to the next item. The bundled demo still plays the original WAVs through the common file adapter. This contract does not establish any real streaming service's permission or ability to interleave spoken audio.
+
 The two source switches can disable news or roadworks. Skip a song to advance to the next song’s introduction. Skip during an intro or report to return directly to music.
 
 The mock travel feed emits versioned start/change/stop events with source, actual, report, receipt and expiry times. The shared scheduler revalidates a queued report before playback, including after an intervening bulletin, suppressing cancelled, expired and duplicate reports rather than claiming a road is clear.
