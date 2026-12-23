@@ -13,7 +13,18 @@
 		D61000000000000000000006 /* SpotifyPlaylists.swift in Sources */ = {isa = PBXBuildFile; fileRef = D62000000000000000000008 /* SpotifyPlaylists.swift */; };
 		D61000000000000000000007 /* SpotifyAccount.swift in Sources */ = {isa = PBXBuildFile; fileRef = D62000000000000000000009 /* SpotifyAccount.swift */; };
 		D61000000000000000000004 /* Audio in Resources */ = {isa = PBXBuildFile; fileRef = D62000000000000000000004 /* Audio */; };
+		D71000000000000000000001 = {isa = PBXBuildFile; fileRef = D72000000000000000000001; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		D73000000000000000000001 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = D66000000000000000000001;
+			proxyType = 1;
+			remoteGlobalIDString = D65000000000000000000001;
+			remoteInfo = PersonalRadioPrototype;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
 		D62000000000000000000001 /* PersonalRadioApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalRadioApp.swift; sourceTree = "<group>"; };
@@ -25,6 +36,8 @@
 		D62000000000000000000004 /* Audio */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Audio; sourceTree = "<group>"; };
 		D62000000000000000000005 /* Info-iOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-iOS.plist"; sourceTree = "<group>"; };
 		D62000000000000000000006 /* PersonalRadioPrototype.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PersonalRadioPrototype.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D72000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalRadioUITests.swift; sourceTree = "<group>"; };
+		D72000000000000000000002 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PersonalRadioPrototypeUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -43,6 +56,7 @@
 				D64000000000000000000002 /* Sources */,
 				D64000000000000000000003 /* Assets */,
 				D64000000000000000000004 /* Configuration */,
+				D74000000000000000000001 /* UITests */,
 				D64000000000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -74,8 +88,14 @@
 		};
 		D64000000000000000000005 /* Products */ = {
 			isa = PBXGroup;
-			children = (D62000000000000000000006 /* PersonalRadioPrototype.app */,);
+			children = (D62000000000000000000006 /* PersonalRadioPrototype.app */, D72000000000000000000002,);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		D74000000000000000000001 = {
+			isa = PBXGroup;
+			children = (D72000000000000000000001,);
+			path = UITests;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -96,6 +116,17 @@
 			productReference = D62000000000000000000006 /* PersonalRadioPrototype.app */;
 			productType = "com.apple.product-type.application";
 		};
+		D75000000000000000000001 /* PersonalRadioPrototypeUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D79000000000000000000001;
+			buildPhases = (D76000000000000000000001,);
+			buildRules = ();
+			dependencies = (D77000000000000000000001,);
+			name = PersonalRadioPrototypeUITests;
+			productName = PersonalRadioPrototypeUITests;
+			productReference = D72000000000000000000002;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -106,6 +137,10 @@
 				LastSwiftUpdateCheck = 1600;
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
+					D75000000000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = D65000000000000000000001;
+					};
 					D65000000000000000000001 = {
 						CreatedOnToolsVersion = 16.0;
 						SystemCapabilities = {
@@ -123,7 +158,7 @@
 			productRefGroup = D64000000000000000000005 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
-			targets = (D65000000000000000000001 /* PersonalRadioPrototype */,);
+			targets = (D65000000000000000000001 /* PersonalRadioPrototype */, D75000000000000000000001,);
 		};
 /* End PBXProject section */
 
@@ -150,7 +185,21 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		D76000000000000000000001 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (D71000000000000000000001,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		D77000000000000000000001 = {
+			isa = PBXTargetDependency;
+			target = D65000000000000000000001;
+			targetProxy = D73000000000000000000001;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		D68000000000000000000001 /* Debug */ = {
@@ -212,6 +261,34 @@
 			};
 			name = Release;
 		};
+		D78000000000000000000001 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.PersonalRadioPrototypeUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = PersonalRadioPrototype;
+			};
+			name = Debug;
+		};
+		D78000000000000000000002 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.PersonalRadioPrototypeUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = PersonalRadioPrototype;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -224,6 +301,12 @@
 		D69000000000000000000002 /* Target configuration list */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (D68000000000000000000003 /* Debug */, D68000000000000000000004 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D79000000000000000000001 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (D78000000000000000000001, D78000000000000000000002,);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
