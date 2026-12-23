@@ -2,11 +2,14 @@
 
 from email.message import Message
 import importlib.util
+from contextlib import redirect_stderr
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+import wave
 
 
 script = Path(__file__).resolve().parents[1] / "elevenlabs-preview.py"
@@ -116,6 +119,59 @@ class ElevenLabsPreviewTests(unittest.TestCase):
     def test_rejects_a_truncated_id3_header(self):
         with self.assertRaisesRegex(preview.PreviewError, "MP3 tag"):
             preview.validate_mp3(b"ID3\x04\x00")
+
+    def test_credentials_are_validated_without_network(self):
+        for inadmissible in ("", "bad key", "test\nkey"):
+            with (
+                self.subTest(inadmissible=inadmissible),
+                mock.patch.dict(preview.os.environ, {preview.API_KEY_ENV: inadmissible}),
+                mock.patch.object(preview.sys.stdin, "isatty", return_value=False),
+            ):
+                with self.assertRaisesRegex(preview.PreviewError, "valid local"):
+                    preview.api_key()
+        with mock.patch.dict(preview.os.environ, {preview.API_KEY_ENV: TEST_KEY}):
+            self.assertEqual(preview.api_key(), TEST_KEY)
+        self.connect.assert_not_called()
+
+    def test_redacts_transport_failure_and_closes_connection(self):
+        connection = self.connect.return_value
+        connection.getresponse.side_effect = OSError("internal-request-detail")
+        with self.assertRaisesRegex(preview.PreviewError, "Could not download") as failure:
+            preview.generate_mp3(preview.DEFAULT_VOICE, TEST_KEY)
+        self.assertNotIn("internal-request-detail", str(failure.exception))
+        connection.close.assert_called_once()
+
+    def test_decoder_checks_the_actual_pcm_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            target = base / "preview.wav"
+            for channels, frames, expected in (
+                (1, 2, None),
+                (2, 2, "not a complete PCM"),
+                (1, 0, "Use a spoken clip"),
+            ):
+                with self.subTest(channels=channels, frames=frames):
+                    with wave.open(str(target), "wb") as audio:
+                        audio.setparams((channels, 2, preview.SAMPLE_RATE, 0, "NONE", "not compressed"))
+                        audio.writeframes(bytes(frames * channels * 2))
+                    with mock.patch.object(preview.subprocess, "run") as convert:
+                        if expected:
+                            with self.assertRaisesRegex(preview.PreviewError, expected):
+                                preview.decode_mp3(MP3_HEADER, base, {})
+                        else:
+                            self.assertEqual(preview.decode_mp3(MP3_HEADER, base, {}), target)
+                            self.assertEqual((base / "preview.mp3").read_bytes(), MP3_HEADER)
+                        convert.assert_called_once()
+
+    def test_missing_local_mp3_returns_cli_error(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(preview.sys, "platform", "darwin"),
+            redirect_stderr(io.StringIO()) as error,
+        ):
+            self.assertEqual(preview.main(["--mp3", str(Path(directory) / "missing.mp3")]), 1)
+        self.assertIn("Could not open the selected MP3 file", error.getvalue())
+        self.connect.assert_not_called()
 
 
 if __name__ == "__main__":

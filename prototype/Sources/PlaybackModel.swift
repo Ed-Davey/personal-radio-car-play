@@ -37,17 +37,54 @@ struct PlaybackEvent: Identifiable {
     let message: String
 }
 
-private enum AudioSource {
+enum AudioSource: Equatable {
     case fixture(String)
     case file(URL)
     case speech(String)
 }
 
-private struct SessionTrack {
+struct SessionTrack: Identifiable, Equatable {
+    let id: String
     let title: String
     let artist: String?
     let source: AudioSource
     let introduction: AudioSource
+}
+
+/// A source supplies an ordered snapshot of app-playable tracks and introductions.
+/// PlaybackModel owns progression, pause/skip and completion events, not the provider.
+/// Remote subscription players are deliberately not represented by this local-file contract.
+protocol SessionMusicProvider {
+    @MainActor func tracks() -> [SessionTrack]
+}
+
+struct MockMusicProvider: SessionMusicProvider {
+    func tracks() -> [SessionTrack] {
+        [
+            (title: "Harbour Lights", artist: "The Breakwater Club"),
+            (title: "Low Tide", artist: "Sundown Parcel"),
+            (title: "Headland Air", artist: "North Marker")
+        ].enumerated().map { index, song in
+            let number = index + 1
+            return SessionTrack(id: "fixture-track-\(number)", title: song.title, artist: song.artist,
+                                source: .fixture("track-\(number)"),
+                                introduction: .fixture("intro-\(number)"))
+        }
+    }
+}
+
+struct LocalPlaylistMusicProvider: SessionMusicProvider {
+    let playlist: LocalPlaylist?
+
+    @MainActor func tracks() -> [SessionTrack] {
+        guard let playlist else { return [] }
+        return playlist.tracks.map { track in
+            let artist = track.artist.map { ", by \($0)" } ?? ""
+            return SessionTrack(id: track.id.uuidString, title: track.title, artist: track.artist,
+                                source: .file(playlist.audioURL(for: track)),
+                                introduction: .speech("Up next, \(track.title)\(artist)."))
+        }
+    }
 }
 
 private struct AudioSegment {
@@ -246,15 +283,6 @@ struct DemoSchedule {
     private static let outputError = "Audio output could not start. Check the output and press Play to retry."
     private static let sessionError = "Audio session unavailable. Press Play to try again."
 
-    private static let demoTracks = [
-        (title: "Harbour Lights", artist: "The Breakwater Club"),
-        (title: "Low Tide", artist: "Sundown Parcel"),
-        (title: "Headland Air", artist: "North Marker")
-    ].enumerated().map { index, song in
-        SessionTrack(title: song.title, artist: song.artist, source: .fixture("track-\(index + 1)"),
-                     introduction: .fixture("intro-\(index + 1)"))
-    }
-
     private(set) var currentTitle = "Ready to listen"
     private(set) var currentSubtitle = "Start your sample listening session."
     private(set) var currentKind = PlaybackKind.idle
@@ -284,7 +312,8 @@ struct DemoSchedule {
     var canEditPlaylist: Bool { mode == .pilot && currentKind == .idle && playlist?.isImporting == false }
     var canPlay: Bool {
         if mode == .spotify { return false }
-        return mode == .demo || isPlaying || isPaused || (canEditPlaylist && playlist?.tracks.isEmpty == false)
+        if mode == .demo { return isPlaying || isPaused || !selectedTracks.isEmpty }
+        return isPlaying || isPaused || (canEditPlaylist && playlist?.tracks.isEmpty == false)
     }
     var progress: Double { duration > 0 ? min(1, elapsed / duration) : 0 }
     var upcoming: [String] {
@@ -300,6 +329,7 @@ struct DemoSchedule {
         return reports.map(\.title) + sessionTracks.dropFirst(trackIndex).map(\.title)
     }
 
+    @ObservationIgnored private let mockMusicProvider: any SessionMusicProvider
     @ObservationIgnored private let bundle: Bundle
     @ObservationIgnored private let makePlayer: @MainActor (URL) throws -> AVAudioPlayer
     @ObservationIgnored private var player: AVAudioPlayer?
@@ -324,10 +354,12 @@ struct DemoSchedule {
         resourceBundle: Bundle = .main,
         mode: ListeningMode = .demo,
         playlistDirectory: URL? = nil,
+        mockMusicProvider: any SessionMusicProvider = MockMusicProvider(),
         makePlayer: @escaping @MainActor (URL) throws -> AVAudioPlayer = { try AVAudioPlayer(contentsOf: $0) }
     ) {
         bundle = resourceBundle
         self.makePlayer = makePlayer
+        self.mockMusicProvider = mockMusicProvider
         self.mode = mode
         do {
             playlist = try LocalPlaylist(directory: playlistDirectory)
@@ -440,12 +472,10 @@ struct DemoSchedule {
     }
 
     private var selectedTracks: [SessionTrack] {
-        if mode == .demo { return Self.demoTracks }
-        guard mode == .pilot, let playlist else { return [] }
-        return playlist.tracks.map { track in
-            let artist = track.artist.map { ", by \($0)" } ?? ""
-            return SessionTrack(title: track.title, artist: track.artist, source: .file(playlist.audioURL(for: track)),
-                                introduction: .speech("Up next, \(track.title)\(artist)."))
+        switch mode {
+        case .demo: mockMusicProvider.tracks()
+        case .pilot: LocalPlaylistMusicProvider(playlist: playlist).tracks()
+        case .spotify: []
         }
     }
 

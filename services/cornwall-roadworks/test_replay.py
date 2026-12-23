@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import subprocess
 import sys
@@ -5,8 +7,9 @@ import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from unittest import mock
 
-from replay import replay, timestamp
+from replay import main, replay, timestamp
 
 ROOT = Path(__file__).resolve().parent
 START = json.loads((ROOT / "fixtures/bude-start.json").read_text())
@@ -88,3 +91,24 @@ class CornwallReplayTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 1)
                     self.assertIn(expected, result.stderr)
                     self.assertEqual(result.stdout, "")
+
+    def test_cli_prints_directory_snapshot(self):
+        with (
+            mock.patch.object(sys, "argv", ["replay.py", "--as-of", AFTER_START, str(ROOT / "fixtures")]),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(main(), 0)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["cornwall_events_replayed"], 1)
+        self.assertEqual(payload["reported_in_progress"][0]["street_name"], "KERNOW CRESCENT")
+
+    def test_cli_reports_empty_directory_without_output(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(sys, "argv", ["replay.py", "--as-of", AFTER_START, directory]),
+            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()) as error,
+        ):
+            self.assertEqual(main(), 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("no JSON notifications", error.getvalue())

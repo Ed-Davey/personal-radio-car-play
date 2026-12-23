@@ -5,6 +5,88 @@ import Testing
 
 @MainActor
 struct PlaybackIntegrationTests {
+    @Test("Mock tracks keep stable identity, matching audio and introductions")
+    func mockProviderTracks() {
+        let source = MockMusicProvider()
+        let tracks = source.tracks()
+        #expect(tracks == source.tracks())
+        #expect(Set(tracks.map(\.id)).count == tracks.count)
+        #expect(tracks.map(\.title) == ["Harbour Lights", "Low Tide", "Headland Air"])
+        for (index, track) in tracks.enumerated() {
+            #expect(track.source == .fixture("track-\(index + 1)"))
+            #expect(track.introduction == .fixture("intro-\(index + 1)"))
+        }
+    }
+
+    @Test("Local provider maps an actual imported file and stable track identity")
+    func localProviderTracks() async throws {
+        let fixture = try TestAudioFixture()
+        defer { fixture.cleanUp() }
+        let url = try fixture.makeWAV("Local title.wav")
+        let playlist = try LocalPlaylist(directory: fixture.playlistDirectory)
+        let source = LocalPlaylistMusicProvider(playlist: playlist)
+        #expect(source.tracks().isEmpty)
+        #expect(LocalPlaylistMusicProvider(playlist: nil).tracks().isEmpty)
+        let imported = try await playlist.importTracks(from: [url])
+        let actual = try #require(imported.first)
+        let item = try #require(source.tracks().first)
+        #expect(item.id == actual.id.uuidString)
+        #expect(item.source == .file(playlist.audioURL(for: actual)))
+        #expect(item.title == actual.title)
+        #expect(item.introduction == .speech("Up next, \(actual.title)."))
+    }
+
+    @Test("A replacement provider drives both complete tracks with pause, skip and restart")
+    func injectedMusicProvider() async throws {
+        let fixture = try TestAudioFixture()
+        defer { fixture.cleanUp() }
+        let audio = try fixture.makeWAV("fixture.wav")
+        let provider = MutableMusicProvider()
+        let players = ControlledPlayerFactory()
+        let model = PlaybackModel(playlistDirectory: fixture.playlistDirectory,
+                                  mockMusicProvider: provider,
+                                  makePlayer: players.makePlayer)
+        defer { model.reset() }
+        #expect(!model.canPlay)
+        model.togglePlayback()
+        #expect(model.currentKind == .idle)
+        provider.items = [
+            SessionTrack(id: "one", title: "First", artist: "Fixture artist",
+                         source: .file(audio), introduction: .file(audio)),
+            SessionTrack(id: "two", title: "Second", artist: nil,
+                         source: .file(audio), introduction: .file(audio))
+        ]
+        model.newsEnabled = false
+        model.worksEnabled = false
+        #expect(model.upcoming == ["First", "Second"])
+        model.togglePlayback()
+        #expect(model.currentTitle == "Introducing First")
+        // Provider changes during playback cannot substitute a different next track.
+        provider.items.reverse()
+        for (kind, title) in [(PlaybackKind.track, "First"), (.announcement, "Introducing Second"),
+                              (.track, "Second"), (.idle, "Session complete")] {
+            try #require(players.current).finish()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while (model.currentKind != kind || model.currentTitle != title) && ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            try #require(model.currentKind == kind)
+            try #require(model.currentTitle == title)
+        }
+        #expect(model.assetError == nil)
+        model.togglePlayback()
+        #expect(model.currentTitle == "Introducing Second")
+        model.togglePlayback()
+        #expect(model.isPaused)
+        model.skip()
+        #expect(model.currentTitle == "Second")
+        #expect(model.isPaused)
+        model.togglePlayback()
+        #expect(model.isPlaying)
+        model.reset()
+        #expect(model.currentKind == .idle)
+    }
+
     @Test("Selecting Spotify stops local playback and leaves it stopped")
     func spotifyModeReleasesLocalPlayback() throws {
         let harness = try PlaybackHarness()
@@ -140,6 +222,41 @@ struct PlaybackIntegrationTests {
         #expect(model.upcoming.isEmpty)
     }
 
+    @Test("The session continues if a news clip fails decoding")
+    func badNewsStillPlaysTravel() async throws {
+        let harness = try PlaybackHarness()
+        defer { harness.cleanUp() }
+        harness.model.togglePlayback()
+        try await harness.finishCurrent(expecting: .track, title: "Harbour Lights")
+        try await harness.finishCurrent(expecting: .news, title: "Hourly news bulletin")
+        let news = try #require(harness.players.current)
+        news.failDecoding()
+        try await harness.waitForPlayback(.travel, title: "Cornwall roadworks")
+        #expect(harness.model.isPlaying)
+        try await harness.finishCurrent(expecting: .announcement, title: "Introducing Low Tide")
+    }
+
+    @Test("An absent optional intro cannot block the song")
+    func missingIntroStillPlaysTrack() throws {
+        let harness = try PlaybackHarness(omitting: ["intro-1"])
+        defer { harness.cleanUp() }
+        harness.model.togglePlayback()
+        #expect(harness.model.currentKind == .track)
+        #expect(harness.model.currentTitle == "Harbour Lights")
+        #expect(harness.model.isPlaying)
+    }
+
+    @Test("An absent track stops instead of skipping ahead")
+    func missingTrackStopsSession() async throws {
+        let harness = try PlaybackHarness(omitting: ["track-1"])
+        defer { harness.cleanUp() }
+        harness.model.togglePlayback()
+        try await harness.finishCurrent(expecting: .idle, title: "Playback stopped")
+        #expect(!harness.model.isPlaying)
+        #expect(harness.model.assetError != nil)
+        #expect(harness.model.upcoming.isEmpty)
+    }
+
     @Test("Disabling a queued report removes it from the upcoming items and playback")
     func disablesQueuedReport() async throws {
         let harness = try PlaybackHarness()
@@ -162,7 +279,7 @@ private struct PlaybackHarness {
     let players: ControlledPlayerFactory
     private let fixture: TestAudioFixture
 
-    init() throws {
+    init(omitting: Set<String> = []) throws {
         let fixture = try TestAudioFixture()
         do {
             let bundleURL = fixture.directory.appendingPathComponent("PlaybackFixtures.bundle")
@@ -180,6 +297,7 @@ private struct PlaybackHarness {
             try plist.write(to: contents.appendingPathComponent("Info.plist"))
             let sample = try fixture.makeWAV("fixture.wav")
             for name in ["intro-1", "intro-2", "intro-3", "track-1", "track-2", "track-3", "news", "travel"] {
+                guard !omitting.contains(name) else { continue }
                 try FileManager.default.copyItem(at: sample, to: audio.appendingPathComponent("\(name).wav"))
             }
 
@@ -257,4 +375,10 @@ private final class ControlledAudioPlayer: AVAudioPlayer {
         active = false
         delegate?.audioPlayerDecodeErrorDidOccur?(self, error: CocoaError(.fileReadCorruptFile))
     }
+}
+
+@MainActor
+private final class MutableMusicProvider: SessionMusicProvider {
+    var items: [SessionTrack] = []
+    func tracks() -> [SessionTrack] { items }
 }
