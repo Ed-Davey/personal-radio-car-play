@@ -118,6 +118,61 @@ struct PlaylistIntegrationTests {
         #expect(reopened.tracks.isEmpty)
     }
 
+    @Test("Invalid selections and oversized batches leave the playlist unchanged")
+    func rejectsInvalidSelections() async throws {
+        let fixture = try TestAudioFixture()
+        defer { fixture.cleanUp() }
+        let source = try fixture.makeWAV("Keep.wav")
+        let playlist = try LocalPlaylist(directory: fixture.playlistDirectory)
+        let tracks = try await playlist.importTracks(from: [source])
+        let emptyImport = try await playlist.importTracks(from: [])
+        #expect(emptyImport.isEmpty)
+        try playlist.move(from: IndexSet(), to: 1)
+        try playlist.remove(at: IndexSet())
+        #expect(throws: LocalPlaylistError.self) { try playlist.move(from: IndexSet(integer: 0), to: -1) }
+        #expect(throws: LocalPlaylistError.self) { try playlist.remove(at: IndexSet(integer: 1)) }
+        do {
+            try await playlist.importTracks(from: Array(repeating: source, count: 100))
+            Issue.record("The playlist exceeded its 100-track limit.")
+        } catch LocalPlaylistError.tooManyTracks {}
+        #expect(playlist.tracks == tracks)
+    }
+
+    @Test("A broken manifest leaves owned audio untouched")
+    func preservesAudioWithCorruptManifest() async throws {
+        let fixture = try TestAudioFixture()
+        defer { fixture.cleanUp() }
+        let source = try fixture.makeWAV("Keep.wav")
+        let playlist = try LocalPlaylist(directory: fixture.playlistDirectory)
+        let imported = try await playlist.importTracks(from: [source])
+        let track = try #require(imported.first)
+        let copy = playlist.audioURL(for: track)
+        let original = try Data(contentsOf: copy)
+        try Data("{not json".utf8).write(to: fixture.playlistDirectory.appendingPathComponent("playlist.json"))
+        do {
+            _ = try LocalPlaylist(directory: fixture.playlistDirectory)
+            Issue.record("A corrupt manifest was accepted.")
+        } catch LocalPlaylistError.invalidManifest {}
+        #expect(try Data(contentsOf: copy) == original)
+    }
+
+    @Test("Clearing removes private copies but not original audio")
+    func clearRetainsOriginal() async throws {
+        let fixture = try TestAudioFixture()
+        defer { fixture.cleanUp() }
+        let source = try fixture.makeWAV("Keep.wav")
+        let playlist = try LocalPlaylist(directory: fixture.playlistDirectory)
+        let imported = try await playlist.importTracks(from: [source])
+        let track = try #require(imported.first)
+        let copy = playlist.audioURL(for: track)
+        try playlist.clear()
+        try playlist.clear()
+        #expect(!FileManager.default.fileExists(atPath: copy.path))
+        #expect(FileManager.default.fileExists(atPath: source.path))
+        let reopened = try LocalPlaylist(directory: fixture.playlistDirectory)
+        #expect(reopened.tracks.isEmpty)
+    }
+
     @Test("A stale library cannot overwrite another instance's edited playlist")
     func rejectsStaleEdit() async throws {
         let fixture = try TestAudioFixture()

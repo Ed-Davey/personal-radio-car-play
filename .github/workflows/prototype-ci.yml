@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [dev]
   push:
-    branches: [V1]
+    branches: [V1, dev]
 
 permissions:
   contents: read
@@ -13,64 +13,132 @@ concurrency:
   group: prototype-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# One Apple Silicon allocation per run: keep all validation stages on the
+# same checked-out tree. V1 integration and PRs both run the complete suite.
 jobs:
-  tests:
-    name: Unit and integration tests
-    runs-on: macos-15
-    timeout-minutes: 15
+  verify:
+    name: Unit, integration, macOS build and iOS UI tests
+    runs-on: macos-26
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
-      - name: Run Swift unit and integration tests
-        run: swift test --package-path prototype --disable-xctest
-
-      - name: Run Cornwall permit replay tests
-        run: python3 -B -m unittest discover -s services/cornwall-roadworks -v
-
-      - name: Run ElevenLabs preview tests
-        run: python3 -B -m unittest discover -s prototype/tools/tests -v
-
-  macos:
-    name: macOS prototype build
-    runs-on: macos-15
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
-          persist-credentials: false
+          python-version: '3.12'
+
+      - name: Run Swift unit and integration tests with coverage
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/radio-coverage"
+          swift test --package-path prototype --disable-xctest --enable-code-coverage
+          coverage_path=$(swift test --package-path prototype --show-codecov-path)
+          cp "$coverage_path" "$RUNNER_TEMP/radio-coverage/swift.json"
+          python3 prototype/tools/swift-coverage.py "$coverage_path" --minimum 84.5 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run Python unit and integration tests with branch coverage
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          python3 -m pip install coverage==7.10.7
+          export COVERAGE_FILE="$RUNNER_TEMP/radio-coverage/.coverage"
+          src=services/cornwall-roadworks,prototype/tools
+          include='*/replay.py,*/elevenlabs-preview.py'
+          python3 -B -m coverage run --branch --source="$src" -m unittest discover -s services/cornwall-roadworks -v
+          python3 -B -m coverage run --branch --append --source="$src" -m unittest discover -s prototype/tools/tests -v
+          python3 -m coverage json --include="$include" -o "$RUNNER_TEMP/radio-coverage/python.json"
+          echo '### Python statement and branch coverage' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python3 -m coverage report --include="$include" --show-missing --fail-under=82 \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: core-coverage
+          path: ${{ runner.temp }}/radio-coverage/*.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build and verify the signed app
+        timeout-minutes: 15
         run: |
           xcrun swiftc -version
           bash prototype/build-mac.sh
           codesign --verify --strict 'prototype/build/Personal Radio Prototype.app'
+          test "$(lipo -archs 'prototype/build/Personal Radio Prototype.app/Contents/MacOS/PersonalRadioPrototype')" = arm64
 
       - name: Test the bundled audio
         run: python3 prototype/check-bundled-audio.py 'prototype/build/Personal Radio Prototype.app'
 
-  ios:
-    name: iOS Simulator build
-    runs-on: macos-15
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Build the app for iOS Simulator
+      - name: Run UI tests on an installed iPhone simulator
+        timeout-minutes: 30
         run: |
+          set -euo pipefail
           xcodebuild -version
+          udid=$(xcrun simctl list devices available -j | python3 prototype/tools/select-ios-simulator.py)
           xcodebuild \
             -project prototype/PersonalRadioPrototype.xcodeproj \
             -scheme PersonalRadioPrototype \
             -configuration Debug \
-            -destination 'generic/platform=iOS Simulator' \
+            -destination "platform=iOS Simulator,id=$udid" \
             -derivedDataPath "$RUNNER_TEMP/personal-radio-ios" \
-            CODE_SIGNING_ALLOWED=NO build
+            -parallel-testing-enabled NO \
+            -enableCodeCoverage YES \
+            -resultBundlePath "$RUNNER_TEMP/personal-radio-ios.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test
+
+      - name: Summarize app target simulator coverage
+        if: success()
+        run: |
+          xcrun xccov view --report --json "$RUNNER_TEMP/personal-radio-ios.xcresult" > "$RUNNER_TEMP/ios-coverage.json"
+          python3 - "$RUNNER_TEMP/ios-coverage.json" >> "$GITHUB_STEP_SUMMARY" <<'PYTHON'
+          import json
+          import sys
+          with open(sys.argv[1]) as report:
+              targets = json.load(report)["targets"]
+          app = next(t for t in targets if t["name"] == "PersonalRadioPrototype.app")
+          print(f"### iOS UI test coverage: {app['lineCoverage']:.2%} of app target lines")
+          PYTHON
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ios-test-results
+          path: |
+            ${{ runner.temp }}/personal-radio-ios.xcresult
+            ${{ runner.temp }}/ios-coverage.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Test bundled audio and background playback configuration
         run: |
           app="$RUNNER_TEMP/personal-radio-ios/Build/Products/Debug-iphonesimulator/PersonalRadioPrototype.app"
           python3 prototype/check-bundled-audio.py --ios "$app"
+
+      # Only publish the already-verified build after every preceding stage
+      # succeeds, and only for an integration or dev push (never a PR).
+      - name: Package the checked ad-hoc-signed preview
+        if: success() && github.event_name == 'push' && (github.ref == 'refs/heads/V1' || github.ref == 'refs/heads/dev')
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          app='prototype/build/Personal Radio Prototype.app'
+          zip="$RUNNER_TEMP/personal-radio-macos.zip"
+          extracted="$RUNNER_TEMP/preview-verification"
+          mkdir -p "$extracted"
+          ditto -c -k --keepParent "$app" "$zip"
+          ditto -x -k "$zip" "$extracted"
+          codesign --verify --strict "$extracted/Personal Radio Prototype.app"
+          python3 prototype/check-bundled-audio.py "$extracted/Personal Radio Prototype.app"
+      - uses: actions/upload-artifact@v4
+        if: success() && github.event_name == 'push' && (github.ref == 'refs/heads/V1' || github.ref == 'refs/heads/dev')
+        with:
+          name: personal-radio-macos-preview
+          path: ${{ runner.temp }}/personal-radio-macos.zip
+          if-no-files-found: error
+          retention-days: 14

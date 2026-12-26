@@ -145,6 +145,7 @@ struct PrototypeView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
+                .accessibilityIdentifier("radio.playPause")
                 .disabled(!playback.canPlay)
                 #if os(macOS)
                 .keyboardShortcut(.space, modifiers: [])
@@ -237,6 +238,7 @@ struct PrototypeView: View {
                     }
                 }
                 .pickerStyle(.menu)
+                .accessibilityIdentifier("radio.scenario")
                 Text("Changing scenario restarts the session. Audio and road reports are sample material.")
                     .font(.caption)
                     .foregroundStyle(muted)
@@ -270,6 +272,7 @@ struct PrototypeView: View {
             }
         }
         .pickerStyle(.menu)
+        .accessibilityIdentifier("radio.source")
     }
 
     @ViewBuilder
