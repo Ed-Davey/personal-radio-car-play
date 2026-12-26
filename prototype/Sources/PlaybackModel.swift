@@ -316,7 +316,7 @@ struct RoadworksSelector {
     private var loggedUnavailable = false
 
     enum Result {
-        case selected(RoadworksEvent), expired, reopened, unavailable, none
+        case selected(RoadworksEvent), expired, reopened, cancelled, unavailable
     }
 
     private func latest(_ events: [RoadworksEvent], at time: Date) -> [RoadworksEvent] {
@@ -324,10 +324,12 @@ struct RoadworksSelector {
         for event in events where event.receivedAt <= time && event.reportedAt <= time && event.actualAt <= time {
             if let previous = byID[event.key.id] {
                 // A higher event version wins, even if input arrives out of order.
-                // If the same version conflicts, a stop wins rather than announcing a closure.
+                // At equal versions, a terminal event wins over an active one.
+                // Prefer cancellation over a conflicting stop: it does not prove reopening.
                 if event.key.version < previous.key.version { continue }
-                if event.key.version == previous.key.version && (!previous.state.isActive || event.state.isActive) {
-                    continue
+                if event.key.version == previous.key.version {
+                    if previous.state == .cancelled || event.state.isActive { continue }
+                    if previous.state == .stopped && event.state != .cancelled { continue }
                 }
             }
             byID[event.key.id] = event
@@ -338,28 +340,35 @@ struct RoadworksSelector {
         }
     }
 
-    mutating func select(from snapshot: RoadworksSnapshot, at time: Date) -> Result {
+    mutating func select(from snapshot: RoadworksSnapshot, at time: Date) -> [Result] {
         guard case .available(let events) = snapshot else {
-            if loggedUnavailable { return .none }
+            if loggedUnavailable { return [] }
             loggedUnavailable = true
-            return .unavailable
+            return [.unavailable]
         }
         loggedUnavailable = false
-        // Stop/expired records are handled only once; a higher active version can be eligible later.
+        var results: [Result] = []
+        var selected = false
+        // Record suppressions without letting unrelated permits consume the one
+        // available report slot. Only mark an active permit handled when selected.
         for event in latest(events, at: time) where !handled.contains(event.key) {
             if !event.state.isActive {
                 handled.insert(event.key)
-                return .reopened
+                results.append(event.state == .cancelled ? .cancelled : .reopened)
+                continue
             }
             if time >= event.expiresAt {
                 handled.insert(event.key)
-                return .expired
+                results.append(.expired)
+                continue
             }
-            if let lastStartedAt, time.timeIntervalSince(lastStartedAt) < 300 { return .none }
+            if selected { continue }
+            if let lastStartedAt, time.timeIntervalSince(lastStartedAt) < 300 { continue }
             handled.insert(event.key)
-            return .selected(event)
+            results.append(.selected(event))
+            selected = true
         }
-        return .none
+        return results
     }
 
     func canStart(_ queued: RoadworksEvent, from snapshot: RoadworksSnapshot, at time: Date) -> Bool {
@@ -382,7 +391,7 @@ struct DemoSchedule {
 
     enum Decision: Equatable {
         case newsReady, newsWaiting, newsExpired, newsUnavailable
-        case roadworksReady, roadworksExpired, roadReopened, roadworksUnavailable
+        case roadworksReady, roadworksExpired, roadReopened, roadworksCancelled, roadworksUnavailable
 
         var message: String {
             switch self {
@@ -393,6 +402,7 @@ struct DemoSchedule {
             case .roadworksReady: "Fresh roadworks report queued"
             case .roadworksExpired: "Travel report expired"
             case .roadReopened: "Road reopened. Previous closure suppressed."
+            case .roadworksCancelled: "Travel report cancelled. Previous report suppressed."
             case .roadworksUnavailable: "Travel feed unavailable. Music continues."
             }
         }
@@ -465,15 +475,17 @@ struct DemoSchedule {
 
         var selectedRoadworks: RoadworksEvent?
         if worksEnabled {
-            switch travelSelector.select(from: travelSnapshot(at: boundaryTime, scenario: scenario),
-                                         at: boundaryTime) {
-            case .selected(let event):
-                selectedRoadworks = event
-                decisions.append(.roadworksReady)
-            case .expired: decisions.append(.roadworksExpired)
-            case .reopened: decisions.append(.roadReopened)
-            case .unavailable: decisions.append(.roadworksUnavailable)
-            case .none: break
+            for result in travelSelector.select(from: travelSnapshot(at: boundaryTime, scenario: scenario),
+                                                at: boundaryTime) {
+                switch result {
+                case .selected(let event):
+                    selectedRoadworks = event
+                    decisions.append(.roadworksReady)
+                case .expired: decisions.append(.roadworksExpired)
+                case .reopened: decisions.append(.roadReopened)
+                case .cancelled: decisions.append(.roadworksCancelled)
+                case .unavailable: decisions.append(.roadworksUnavailable)
+                }
             }
         }
         return Boundary(time: boundaryTime, decisions: decisions, newsEdition: selectedNews,
