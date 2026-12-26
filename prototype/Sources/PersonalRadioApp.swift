@@ -5,6 +5,7 @@ import SwiftUI
 struct PersonalRadioApp: App {
     @State private var playback: PlaybackModel
     @State private var spotifyPlaylists: SpotifyPlaylistLibrary
+    private var uiTestFixtureImportEnabled = false
 
     init() {
         #if DEBUG && os(iOS)
@@ -14,6 +15,7 @@ struct PersonalRadioApp: App {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(session.uuidString, isDirectory: true)
             _playback = State(initialValue: PlaybackModel(mode: .pilot, playlistDirectory: directory))
             _spotifyPlaylists = State(initialValue: SpotifyPlaylistLibrary(defaults: defaults))
+            uiTestFixtureImportEnabled = ProcessInfo.processInfo.arguments.contains("--uitest-playlist-fixtures")
             return
         }
         #endif
@@ -23,7 +25,8 @@ struct PersonalRadioApp: App {
 
     var body: some Scene {
         WindowGroup {
-            PrototypeView(playback: playback, spotifyPlaylists: spotifyPlaylists)
+            PrototypeView(playback: playback, spotifyPlaylists: spotifyPlaylists,
+                          uiTestFixtureImportEnabled: uiTestFixtureImportEnabled)
                 .preferredColorScheme(.dark)
                 #if os(macOS)
                 .frame(minWidth: 710, minHeight: 630)

@@ -11,6 +11,7 @@ private let mint = Color(red: 0.68, green: 0.87, blue: 0.79)
 struct PrototypeView: View {
     @Bindable var playback: PlaybackModel
     let spotifyPlaylists: SpotifyPlaylistLibrary
+    var uiTestFixtureImportEnabled = false
     @State private var importingFiles = false
     @State private var playlistMessage: String?
 
@@ -53,15 +54,7 @@ struct PrototypeView: View {
         .background(backdrop.ignoresSafeArea())
         .tint(mint)
         .fileImporter(isPresented: $importingFiles, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
-            Task { @MainActor in
-                guard playback.canEditPlaylist, let playlist = playback.playlist else { return }
-                do {
-                    let tracks = try await playlist.importTracks(from: result.get())
-                    playlistMessage = tracks.count == 1 ? "Added one track." : "Added \(tracks.count) tracks."
-                } catch {
-                    playlistMessage = error.localizedDescription
-                }
-            }
+            handlePlaylistImport(result)
         }
     }
 
@@ -304,6 +297,7 @@ struct PrototypeView: View {
                                 Text(track.title)
                                     .font(.caption)
                                     .lineLimit(1)
+                                    .accessibilityIdentifier("radio.playlist.title.\(index)")
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 Button {
                                     changePlaylist { try playlist.move(from: IndexSet(integer: index), to: index - 1) }
@@ -314,11 +308,13 @@ struct PrototypeView: View {
                                     changePlaylist { try playlist.move(from: IndexSet(integer: index), to: index + 2) }
                                 } label: { Image(systemName: "chevron.down") }
                                 .accessibilityLabel("Move \(track.title) down")
+                                .accessibilityIdentifier("radio.playlist.moveDown.\(index)")
                                 .disabled(index == playlist.tracks.count - 1)
                                 Button {
                                     changePlaylist { try playlist.remove(at: IndexSet(integer: index)) }
                                 } label: { Image(systemName: "trash") }
                                 .accessibilityLabel("Remove \(track.title) from playlist")
+                                .accessibilityIdentifier("radio.playlist.remove.\(index)")
                             }
                         }
                     }
@@ -329,12 +325,50 @@ struct PrototypeView: View {
             }
             if let playlistMessage {
                 Text(playlistMessage)
+                    .accessibilityIdentifier("radio.playlist.message")
                     .font(.caption)
                     .foregroundStyle(muted)
             }
+            #if DEBUG && os(iOS)
+            if uiTestFixtureImportEnabled {
+                Button("Import test fixtures") {
+                    let fixtures = ["track-1", "track-2"].compactMap {
+                        Bundle.main.url(forResource: $0, withExtension: "wav", subdirectory: "Audio")
+                    }
+                    handlePlaylistImport(fixtures.count == 2
+                                         ? .success(fixtures)
+                                         : .failure(CocoaError(.fileNoSuchFile)))
+                }
+                .accessibilityIdentifier("radio.uitest.importFixtures")
+                .disabled(!playback.canEditPlaylist)
+                Button("Import empty test selection") {
+                    handlePlaylistImport(.success([]))
+                }
+                .accessibilityIdentifier("radio.uitest.importEmpty")
+                .disabled(!playback.canEditPlaylist)
+                Button("Import unsupported test selection") {
+                    let unsupported = FileManager.default.temporaryDirectory.appendingPathComponent("Invalid.txt")
+                    handlePlaylistImport(.success([unsupported]))
+                }
+                .accessibilityIdentifier("radio.uitest.importInvalid")
+                .disabled(!playback.canEditPlaylist)
+            }
+            #endif
         } else if let error = playback.playlistLoadError {
             Label(error, systemImage: "exclamationmark.triangle")
                 .font(.caption)
+        }
+    }
+
+    private func handlePlaylistImport(_ result: Result<[URL], Error>) {
+        Task { @MainActor in
+            guard playback.canEditPlaylist, let playlist = playback.playlist else { return }
+            do {
+                let tracks = try await playlist.importTracks(from: result.get())
+                playlistMessage = tracks.count == 1 ? "Added one track." : "Added \(tracks.count) tracks."
+            } catch {
+                playlistMessage = error.localizedDescription
+            }
         }
     }
 
