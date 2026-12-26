@@ -215,8 +215,11 @@ struct DemoScheduleTests {
         let stop = travel(version: 3, state: .cancelled, at: time(405), expiry: time(900))
         provider.value = .available([stop, start, change])
         #expect(!schedule.canStartTravel(change, at: time(406), scenario: .standard))
-        #expect(schedule.afterTrack(3, at: time(420), scenario: .standard,
-                                    newsEnabled: false, worksEnabled: true).decisions == [.roadReopened])
+        let cancellation = schedule.afterTrack(3, at: time(420), scenario: .standard,
+                                               newsEnabled: false, worksEnabled: true)
+        #expect(cancellation.decisions == [.roadworksCancelled])
+        #expect(cancellation.decisions.first?.message == "Travel report cancelled. Previous report suppressed.")
+        #expect(cancellation.roadworksEvent == nil)
         provider.value = .unavailable
         #expect(schedule.afterTrack(4, at: time(440), scenario: .standard,
                                     newsEnabled: false, worksEnabled: true).decisions == [.roadworksUnavailable])
@@ -225,8 +228,47 @@ struct DemoScheduleTests {
                                     newsEnabled: false, worksEnabled: true).decisions.isEmpty)
     }
 
-    private func travel(version: Int, state: RoadworksState, at time: Date, expiry: Date) -> RoadworksEvent {
-        RoadworksEvent(key: RoadworksKey(id: "mock-permit", version: version), state: state,
+    @Test func unrelatedSuppressedPermitsDoNotHideFreshReports() {
+        let provider = MutableTravelProvider()
+        let fresh = travel(id: "fresh", version: 1, state: .started, at: time(30), expiry: time(100))
+        let other = travel(id: "other", version: 1, state: .started, at: time(20), expiry: time(900))
+        let expired = travel(id: "expired", version: 1, state: .started, at: time(40), expiry: time(60))
+        let stopped = travel(id: "stopped", version: 2, state: .stopped, at: time(45), expiry: time(900))
+        let cancelled = travel(id: "cancelled", version: 2, state: .cancelled, at: time(50), expiry: time(900))
+        provider.value = .available([fresh, cancelled, expired, other, stopped, cancelled])
+        var schedule = DemoSchedule(roadworksProvider: provider, boundaryClock: { _, now, _ in now })
+        let first = schedule.afterTrack(0, at: time(60), scenario: .standard,
+                                        newsEnabled: false, worksEnabled: true)
+        #expect(first.decisions == [.roadworksCancelled, .roadReopened, .roadworksExpired, .roadworksReady])
+        #expect(first.roadworksEvent == fresh)
+        schedule.recordTravelStart(at: time(60))
+        let tooEarly = schedule.afterTrack(1, at: time(359), scenario: .standard,
+                                           newsEnabled: false, worksEnabled: true)
+        #expect(tooEarly.decisions.isEmpty)
+        #expect(tooEarly.roadworksEvent == nil)
+        let next = schedule.afterTrack(2, at: time(360), scenario: .standard,
+                                       newsEnabled: false, worksEnabled: true)
+        #expect(next.decisions == [.roadworksReady])
+        #expect(next.roadworksEvent == other)
+    }
+
+    @Test func equalVersionCancellationSuppressesClaimOfReopeningInEitherOrder() {
+        let provider = MutableTravelProvider()
+        let stop = travel(version: 2, state: .stopped, at: time(40), expiry: time(900))
+        let cancel = travel(version: 2, state: .cancelled, at: time(40), expiry: time(900))
+        for events in [[stop, cancel], [cancel, stop]] {
+            provider.value = .available(events)
+            var schedule = DemoSchedule(roadworksProvider: provider, boundaryClock: { _, now, _ in now })
+            let decision = schedule.afterTrack(0, at: time(60), scenario: .standard,
+                                               newsEnabled: false, worksEnabled: true)
+            #expect(decision.decisions == [.roadworksCancelled])
+            #expect(decision.roadworksEvent == nil)
+        }
+    }
+
+    private func travel(id: String = "mock-permit", version: Int, state: RoadworksState,
+                        at time: Date, expiry: Date) -> RoadworksEvent {
+        RoadworksEvent(key: RoadworksKey(id: id, version: version), state: state,
                        actualAt: time, reportedAt: time, receivedAt: time, expiresAt: expiry,
                        sourceName: "Fixture works", audio: .fixture("travel"))
     }
