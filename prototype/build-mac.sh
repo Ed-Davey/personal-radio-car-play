@@ -16,7 +16,12 @@ if [[ $# -ne 0 ]]; then
   app="$preview_directory/Personal Radio Presenter Preview.app"
 fi
 contents="$app/Contents"
-module_cache="${TMPDIR:-/tmp}/personal-radio-prototype-swift-$UID"
+architecture="${RADIO_MAC_BUILD_ARCH:-$(uname -m)}"
+case "$architecture" in
+  arm64|x86_64) ;;
+  *) printf '%s\n' 'RADIO_MAC_BUILD_ARCH must be arm64 or x86_64' >&2; exit 2 ;;
+esac
+module_cache="${TMPDIR:-/tmp}/personal-radio-prototype-swift-$UID-$architecture"
 
 mkdir -p "$contents/MacOS" "$contents/Resources" "$module_cache"
 cp "$root/Support/macOS-Info.plist" "$contents/Info.plist"
@@ -29,7 +34,7 @@ if [[ -n "$preview_audio" ]]; then
 fi
 
 xcrun swiftc \
-  -target "$(uname -m)-apple-macosx14.0" \
+  -target "$architecture-apple-macosx14.0" \
   -swift-version 6 \
   -module-cache-path "$module_cache" \
   -parse-as-library \
