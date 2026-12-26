@@ -127,6 +127,7 @@ private struct AudioSegment {
     let title: String
     let subtitle: String
     let source: AudioSource
+    var travelEvent: RoadworksEvent? = nil
 }
 
 private final class AudioCompletion: NSObject, AVAudioPlayerDelegate {
@@ -200,6 +201,188 @@ private final class SpeechCompletion: NSObject, AVSpeechSynthesizerDelegate {
     }
 }
 
+/// Normalised, complete audio editions from a provider's locally available cache.
+/// The coordinator selects episodes at song boundaries, not on provider timers.
+enum NewsAudioAsset: Equatable {
+    case fixture(String)
+    case file(URL)
+}
+
+struct NewsEdition: Equatable {
+    let id: String
+    let slotStart: Date
+    let availableAt: Date
+    let expiresAt: Date
+    let sourceName: String
+    let isComplete: Bool
+    let audio: NewsAudioAsset
+
+    static func slot(containing date: Date) -> Date {
+        Date(timeIntervalSince1970: floor(date.timeIntervalSince1970 / 3_600) * 3_600)
+    }
+
+    var slotLabel: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.timeZone = TimeZone(identifier: "Europe/London")
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: slotStart)
+    }
+}
+
+enum NewsFeedSnapshot: Equatable {
+    case available([NewsEdition])
+    case unavailable
+}
+
+protocol HourlyNewsProvider {
+    func snapshot(at time: Date) -> NewsFeedSnapshot
+}
+
+/// Offline, repeatable sample data; a real adapter will normalise its own feed
+/// into the same records after checking download integrity and source rights.
+struct MockHourlyNewsProvider: HourlyNewsProvider {
+    let scenario: PlaybackScenario
+
+    func snapshot(at time: Date) -> NewsFeedSnapshot {
+        let hour = DemoSchedule.bulletinHour
+        return .available([
+            NewsEdition(id: "sample-2026-11-18T10:00Z", slotStart: hour,
+                        availableAt: hour.addingTimeInterval(scenario == .lateNews ? 120 : 30),
+                        expiresAt: hour.addingTimeInterval(900),
+                        sourceName: "Sample bulletin", isComplete: true, audio: .fixture("news"))
+        ])
+    }
+}
+
+enum RoadworksState: Equatable {
+    case started, changed, stopped, cancelled
+
+    var isActive: Bool { self == .started || self == .changed }
+}
+
+struct RoadworksKey: Hashable {
+    let id: String
+    let version: Int
+}
+
+struct RoadworksEvent: Equatable {
+    let key: RoadworksKey
+    let state: RoadworksState
+    let actualAt: Date
+    let reportedAt: Date
+    let receivedAt: Date
+    let expiresAt: Date
+    let sourceName: String
+    let audio: NewsAudioAsset
+}
+
+enum RoadworksSnapshot {
+    case available([RoadworksEvent])
+    case unavailable
+}
+
+protocol RoadworksProvider {
+    func snapshot(at time: Date) -> RoadworksSnapshot
+}
+
+/// Normalised offline permit events; a real Street Manager adapter will
+/// validate and map received notifications before returning this same shape.
+struct MockRoadworksProvider: RoadworksProvider {
+    let scenario: PlaybackScenario
+
+    func snapshot(at time: Date) -> RoadworksSnapshot {
+        let hour = DemoSchedule.bulletinHour
+        let update = hour.addingTimeInterval(30)
+        let started = RoadworksEvent(key: RoadworksKey(id: "sample-Lantern-Cove", version: 1),
+                                    state: .started, actualAt: update, reportedAt: update,
+                                    receivedAt: update, expiresAt: update.addingTimeInterval(300),
+                                    sourceName: "Sample report · Lantern Cove", audio: .fixture("travel"))
+        if scenario == .reopened {
+            let stop = hour.addingTimeInterval(45)
+            return .available([started,
+                RoadworksEvent(key: RoadworksKey(id: started.key.id, version: 2),
+                               state: .stopped, actualAt: stop, reportedAt: stop,
+                               receivedAt: stop, expiresAt: stop.addingTimeInterval(300),
+                               sourceName: started.sourceName, audio: started.audio)])
+        }
+        return .available([started])
+    }
+}
+
+struct RoadworksSelector {
+    private var handled: Set<RoadworksKey> = []
+    private var lastStartedAt: Date?
+    private var loggedUnavailable = false
+
+    enum Result {
+        case selected(RoadworksEvent), expired, reopened, cancelled, unavailable
+    }
+
+    private func latest(_ events: [RoadworksEvent], at time: Date) -> [RoadworksEvent] {
+        var byID: [String: RoadworksEvent] = [:]
+        for event in events where event.receivedAt <= time && event.reportedAt <= time && event.actualAt <= time {
+            if let previous = byID[event.key.id] {
+                // A higher event version wins, even if input arrives out of order.
+                // At equal versions, a terminal event wins over an active one.
+                // Prefer cancellation over a conflicting stop: it does not prove reopening.
+                if event.key.version < previous.key.version { continue }
+                if event.key.version == previous.key.version {
+                    if previous.state == .cancelled || event.state.isActive { continue }
+                    if previous.state == .stopped && event.state != .cancelled { continue }
+                }
+            }
+            byID[event.key.id] = event
+        }
+        return byID.values.sorted {
+            if $0.reportedAt == $1.reportedAt { return $0.key.id < $1.key.id }
+            return $0.reportedAt > $1.reportedAt
+        }
+    }
+
+    mutating func select(from snapshot: RoadworksSnapshot, at time: Date) -> [Result] {
+        guard case .available(let events) = snapshot else {
+            if loggedUnavailable { return [] }
+            loggedUnavailable = true
+            return [.unavailable]
+        }
+        loggedUnavailable = false
+        var results: [Result] = []
+        var selected = false
+        // Record suppressions without letting unrelated permits consume the one
+        // available report slot. Only mark an active permit handled when selected.
+        for event in latest(events, at: time) where !handled.contains(event.key) {
+            if !event.state.isActive {
+                handled.insert(event.key)
+                results.append(event.state == .cancelled ? .cancelled : .reopened)
+                continue
+            }
+            if time >= event.expiresAt {
+                handled.insert(event.key)
+                results.append(.expired)
+                continue
+            }
+            if selected { continue }
+            if let lastStartedAt, time.timeIntervalSince(lastStartedAt) < 300 { continue }
+            handled.insert(event.key)
+            results.append(.selected(event))
+            selected = true
+        }
+        return results
+    }
+
+    func canStart(_ queued: RoadworksEvent, from snapshot: RoadworksSnapshot, at time: Date) -> Bool {
+        guard time < queued.expiresAt,
+              case .available(let events) = snapshot,
+              let current = latest(events, at: time).first(where: { $0.key.id == queued.key.id }),
+              current == queued, current.state.isActive else { return false }
+        if let lastStartedAt, time.timeIntervalSince(lastStartedAt) < 300 { return false }
+        return true
+    }
+
+    mutating func recordStart(at time: Date) { lastStartedAt = time }
+}
+
 struct DemoSchedule {
     // 18 November 2026, 10:00 GMT. The demo advances to sample boundaries
     // so each scenario fits into one short listening session.
@@ -207,17 +390,20 @@ struct DemoSchedule {
     static let startTime = bulletinHour.addingTimeInterval(-30)
 
     enum Decision: Equatable {
-        case newsReady, newsWaiting, newsExpired
-        case roadworksReady, roadworksExpired, roadReopened
+        case newsReady, newsWaiting, newsExpired, newsUnavailable
+        case roadworksReady, roadworksExpired, roadReopened, roadworksCancelled, roadworksUnavailable
 
         var message: String {
             switch self {
             case .newsReady: "Fresh bulletin queued at song boundary"
             case .newsWaiting: "Bulletin still loading. Music continues."
             case .newsExpired: "Hourly bulletin expired"
+            case .newsUnavailable: "News feed unavailable. Music continues."
             case .roadworksReady: "Fresh roadworks report queued"
             case .roadworksExpired: "Travel report expired"
             case .roadReopened: "Road reopened. Previous closure suppressed."
+            case .roadworksCancelled: "Travel report cancelled. Previous report suppressed."
+            case .roadworksUnavailable: "Travel feed unavailable. Music continues."
             }
         }
     }
@@ -225,47 +411,96 @@ struct DemoSchedule {
     struct Boundary {
         let time: Date
         let decisions: [Decision]
+        let newsEdition: NewsEdition?
+        let roadworksEvent: RoadworksEvent?
     }
 
-    private var handledNews = false
-    private var handledRoadworks = false
-    private var loggedLateNews = false
+    private let newsProvider: (any HourlyNewsProvider)?
+    private let roadworksProvider: (any RoadworksProvider)?
+    private var travelSelector = RoadworksSelector()
+    private let boundaryClock: (Int, Date, PlaybackScenario) -> Date
+    private var handledNewsSlots: Set<Date> = []
+    private var loggedWaitingSlots: Set<Date> = []
+    private var loggedUnavailableSlots: Set<Date> = []
+
+    init(newsProvider: (any HourlyNewsProvider)? = nil,
+         roadworksProvider: (any RoadworksProvider)? = nil,
+         boundaryClock: ((Int, Date, PlaybackScenario) -> Date)? = nil) {
+        self.newsProvider = newsProvider
+        self.roadworksProvider = roadworksProvider
+        self.boundaryClock = boundaryClock ?? Self.sampleBoundary
+    }
+
+    private static func sampleBoundary(index: Int, time: Date, scenario: PlaybackScenario) -> Date {
+        let minutes = scenario == .expired ? 16 + 4 * index : 1 + 4 * index
+        return max(time, bulletinHour.addingTimeInterval(Double(minutes * 60)))
+    }
 
     mutating func afterTrack(
         _ index: Int, at time: Date, scenario: PlaybackScenario, newsEnabled: Bool, worksEnabled: Bool
     ) -> Boundary {
-        let minutes = scenario == .expired ? 16 + 4 * index : 1 + 4 * index
-        let boundaryTime = max(time, Self.bulletinHour.addingTimeInterval(Double(minutes * 60)))
+        let boundaryTime = max(time, boundaryClock(index, time, scenario))
         var decisions: [Decision] = []
+        var selectedNews: NewsEdition?
 
-        if newsEnabled && !handledNews {
-            let expiry = Self.bulletinHour.addingTimeInterval(15 * 60)
-            let available = Self.bulletinHour.addingTimeInterval(scenario == .lateNews ? 2 * 60 : 30)
-            if boundaryTime >= expiry {
-                handledNews = true
-                decisions.append(.newsExpired)
-            } else if boundaryTime >= available {
-                handledNews = true
-                decisions.append(.newsReady)
-            } else if !loggedLateNews {
-                loggedLateNews = true
-                decisions.append(.newsWaiting)
+        let slot = NewsEdition.slot(containing: boundaryTime)
+        if newsEnabled && !handledNewsSlots.contains(slot) {
+            let provider = newsProvider ?? MockHourlyNewsProvider(scenario: scenario)
+            switch provider.snapshot(at: boundaryTime) {
+            case .unavailable:
+                if loggedUnavailableSlots.insert(slot).inserted {
+                    decisions.append(.newsUnavailable)
+                }
+            case .available(let editions):
+                let candidates = editions.filter { $0.slotStart == slot }
+                // A complete, started download whose deadline has not arrived is
+                // eligible. Ignore records from other hour slots and duplicates.
+                if let ready = candidates.filter({
+                    $0.isComplete && $0.availableAt <= boundaryTime && boundaryTime < $0.expiresAt
+                }).sorted(by: {
+                    if $0.availableAt == $1.availableAt { return $0.id < $1.id }
+                    return $0.availableAt > $1.availableAt
+                }).first {
+                    handledNewsSlots.insert(slot)
+                    selectedNews = ready
+                    decisions.append(.newsReady)
+                } else if !candidates.isEmpty && candidates.allSatisfy({ boundaryTime >= $0.expiresAt }) {
+                    handledNewsSlots.insert(slot)
+                    decisions.append(.newsExpired)
+                } else if loggedWaitingSlots.insert(slot).inserted {
+                    decisions.append(.newsWaiting)
+                }
             }
         }
 
-        if worksEnabled && !handledRoadworks {
-            handledRoadworks = true
-            let update = Self.bulletinHour.addingTimeInterval(30)
-            if scenario == .reopened {
-                decisions.append(.roadReopened)
-            } else if boundaryTime.timeIntervalSince(update) >= 5 * 60 {
-                decisions.append(.roadworksExpired)
-            } else {
-                decisions.append(.roadworksReady)
+        var selectedRoadworks: RoadworksEvent?
+        if worksEnabled {
+            for result in travelSelector.select(from: travelSnapshot(at: boundaryTime, scenario: scenario),
+                                                at: boundaryTime) {
+                switch result {
+                case .selected(let event):
+                    selectedRoadworks = event
+                    decisions.append(.roadworksReady)
+                case .expired: decisions.append(.roadworksExpired)
+                case .reopened: decisions.append(.roadReopened)
+                case .cancelled: decisions.append(.roadworksCancelled)
+                case .unavailable: decisions.append(.roadworksUnavailable)
+                }
             }
         }
-        return Boundary(time: boundaryTime, decisions: decisions)
+        return Boundary(time: boundaryTime, decisions: decisions, newsEdition: selectedNews,
+                        roadworksEvent: selectedRoadworks)
     }
+
+    private func travelSnapshot(at time: Date, scenario: PlaybackScenario) -> RoadworksSnapshot {
+        (roadworksProvider ?? MockRoadworksProvider(scenario: scenario)).snapshot(at: time)
+    }
+
+    func canStartTravel(_ event: RoadworksEvent, at time: Date, scenario: PlaybackScenario) -> Bool {
+        travelSelector.canStart(event, from: travelSnapshot(at: time, scenario: scenario), at: time)
+    }
+
+    mutating func recordTravelStart(at time: Date) { travelSelector.recordStart(at: time) }
 }
 
 @MainActor @Observable final class PlaybackModel {
@@ -323,6 +558,7 @@ struct DemoSchedule {
     @ObservationIgnored private let makePlayer: @MainActor (URL) throws -> AVAudioPlayer
     @ObservationIgnored private let makeMusicTransport: (@MainActor (SessionTrack) throws -> any ItemTransport)?
     @ObservationIgnored private var player: (any ItemTransport)?
+    @ObservationIgnored private var unstartedTravel: RoadworksEvent?
     @ObservationIgnored private var progressTimer: Timer?
     @ObservationIgnored private var audioStart = DemoSchedule.startTime
     @ObservationIgnored private var playerID: UUID?
@@ -336,17 +572,21 @@ struct DemoSchedule {
     private var sessionTracks: [SessionTrack] = []
     private var trackIndex = 0
     private var pending: [AudioSegment] = []
-    @ObservationIgnored private var demoSchedule = DemoSchedule()
+    @ObservationIgnored private let makeDemoSchedule: () -> DemoSchedule
+    @ObservationIgnored private var demoSchedule: DemoSchedule
     private var completed = false
 
     init(
         resourceBundle: Bundle = .main,
         mode: ListeningMode = .demo,
+        demoScheduleFactory: @escaping () -> DemoSchedule = { DemoSchedule() },
         playlistDirectory: URL? = nil,
         mockMusicProvider: any SessionMusicProvider = MockMusicProvider(),
         makeMusicTransport: (@MainActor (SessionTrack) throws -> any ItemTransport)? = nil,
         makePlayer: @escaping @MainActor (URL) throws -> AVAudioPlayer = { try AVAudioPlayer(contentsOf: $0) }
     ) {
+        self.makeDemoSchedule = demoScheduleFactory
+        self.demoSchedule = demoScheduleFactory()
         bundle = resourceBundle
         self.makePlayer = makePlayer
         self.mockMusicProvider = mockMusicProvider
@@ -390,7 +630,7 @@ struct DemoSchedule {
         pending = []
         sessionTracks = []
         trackIndex = 0
-        demoSchedule = DemoSchedule()
+        demoSchedule = makeDemoSchedule()
         completed = false
         assetError = nil
         phaseLog = []
@@ -487,6 +727,11 @@ struct DemoSchedule {
             if segment.kind == .news && !newsEnabled || segment.kind == .travel && !worksEnabled {
                 continue
             }
+            if let event = segment.travelEvent,
+               !demoSchedule.canStartTravel(event, at: demoTime, scenario: scenario) {
+                record("Queued travel report is no longer current. Music continues.")
+                continue
+            }
             if case .speech(let text) = segment.source {
                 prepareDisplay(for: segment)
                 speechText = text
@@ -526,6 +771,7 @@ struct DemoSchedule {
             next.prepare()
             playerID = identity
             player = next
+            unstartedTravel = segment.travelEvent
             prepareDisplay(for: segment)
             duration = next.duration
             if autoplay {
@@ -604,12 +850,23 @@ struct DemoSchedule {
     }
 
     private func begin(_ source: any ItemTransport) {
+        if let event = unstartedTravel,
+           !worksEnabled || !demoSchedule.canStartTravel(event, at: demoTime, scenario: scenario) {
+            record("Queued travel report is no longer current. Music continues.")
+            discardPlayer()
+            loadNext(autoplay: true)
+            return
+        }
         let currentTime = source.currentTime
         guard source.play() else {
             recordAssetError(Self.outputError)
             releaseAudioSession()
             publishNowPlaying()
             return
+        }
+        if unstartedTravel != nil {
+            demoSchedule.recordTravelStart(at: demoTime)
+            unstartedTravel = nil
         }
         if assetError == Self.outputError { assetError = nil }
         isPlaying = true
@@ -656,11 +913,25 @@ struct DemoSchedule {
         for decision in boundary.decisions {
             switch decision {
             case .newsReady:
-                segments.append(AudioSegment(kind: .news, title: "Hourly news bulletin",
-                                             subtitle: "Sample bulletin · 10:00 edition", source: .fixture("news")))
+                if let edition = boundary.newsEdition {
+                    let audio: AudioSource = switch edition.audio {
+                    case .fixture(let name): .fixture(name)
+                    case .file(let url): .file(url)
+                    }
+                    segments.append(AudioSegment(kind: .news, title: "Hourly news bulletin",
+                                                 subtitle: "\(edition.sourceName) · \(edition.slotLabel) edition",
+                                                 source: audio))
+                }
             case .roadworksReady:
-                segments.append(AudioSegment(kind: .travel, title: "Cornwall roadworks",
-                                             subtitle: "Sample report · Lantern Cove", source: .fixture("travel")))
+                if let event = boundary.roadworksEvent {
+                    let audio: AudioSource = switch event.audio {
+                    case .fixture(let name): .fixture(name)
+                    case .file(let url): .file(url)
+                    }
+                    segments.append(AudioSegment(kind: .travel, title: "Cornwall roadworks",
+                                                 subtitle: event.sourceName, source: audio,
+                                                 travelEvent: event))
+                }
             default:
                 break
             }
@@ -681,6 +952,7 @@ struct DemoSchedule {
     }
 
     private func discardPlayer() {
+        unstartedTravel = nil
         playerID = nil
         player?.onCompletion = nil
         player?.stop()

@@ -308,6 +308,41 @@ struct PlaybackIntegrationTests {
         #expect(model.upcoming.isEmpty)
     }
 
+    @Test("The session continues if a news clip fails decoding")
+    func badNewsStillPlaysTravel() async throws {
+        let harness = try PlaybackHarness()
+        defer { harness.cleanUp() }
+        harness.model.togglePlayback()
+        try await harness.finishCurrent(expecting: .track, title: "Harbour Lights")
+        try await harness.finishCurrent(expecting: .news, title: "Hourly news bulletin")
+        let news = try #require(harness.players.current)
+        news.failDecoding()
+        try await harness.waitForPlayback(.travel, title: "Cornwall roadworks")
+        #expect(harness.model.isPlaying)
+        try await harness.finishCurrent(expecting: .announcement, title: "Introducing Low Tide")
+    }
+
+    @Test("An absent optional intro cannot block the song")
+    func missingIntroStillPlaysTrack() throws {
+        let harness = try PlaybackHarness(omitting: ["intro-1"])
+        defer { harness.cleanUp() }
+        harness.model.togglePlayback()
+        #expect(harness.model.currentKind == .track)
+        #expect(harness.model.currentTitle == "Harbour Lights")
+        #expect(harness.model.isPlaying)
+    }
+
+    @Test("An absent track stops instead of skipping ahead")
+    func missingTrackStopsSession() async throws {
+        let harness = try PlaybackHarness(omitting: ["track-1"])
+        defer { harness.cleanUp() }
+        harness.model.togglePlayback()
+        try await harness.finishCurrent(expecting: .idle, title: "Playback stopped")
+        #expect(!harness.model.isPlaying)
+        #expect(harness.model.assetError != nil)
+        #expect(harness.model.upcoming.isEmpty)
+    }
+
     @Test("Disabling a queued report removes it from the upcoming items and playback")
     func disablesQueuedReport() async throws {
         let harness = try PlaybackHarness()
@@ -330,7 +365,7 @@ private struct PlaybackHarness {
     let players: ControlledPlayerFactory
     private let fixture: TestAudioFixture
 
-    init(musicProvider: any SessionMusicProvider = MockMusicProvider(),
+    init(omitting: Set<String> = [], musicProvider: any SessionMusicProvider = MockMusicProvider(),
          makeMusicTransport: (@MainActor (SessionTrack) throws -> any ItemTransport)? = nil) throws {
         let fixture = try TestAudioFixture()
         do {
@@ -349,6 +384,7 @@ private struct PlaybackHarness {
             try plist.write(to: contents.appendingPathComponent("Info.plist"))
             let sample = try fixture.makeWAV("fixture.wav")
             for name in ["intro-1", "intro-2", "intro-3", "track-1", "track-2", "track-3", "news", "travel"] {
+                guard !omitting.contains(name) else { continue }
                 try FileManager.default.copyItem(at: sample, to: audio.appendingPathComponent("\(name).wav"))
             }
 

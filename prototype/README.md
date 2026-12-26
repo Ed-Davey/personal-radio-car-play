@@ -36,12 +36,32 @@ The demo composition can substitute an item transport alongside its catalogue. A
 
 The two source switches can disable news or roadworks. Skip a song to advance to the next song’s introduction. Skip during an intro or report to return directly to music.
 
+The mock travel feed emits versioned start/change/stop events with source, actual, report, receipt and expiry times. The shared scheduler revalidates a queued report before playback, including after an intervening bulletin, suppressing cancelled, expired and duplicate reports rather than claiming a road is clear.
+
 ## Try on iPhone
 
 Open `PersonalRadioPrototype.xcodeproj` in full Xcode. Select the **PersonalRadioPrototype** target, set a unique bundle identifier if needed, and choose your development team under **Signing & Capabilities**. Select a connected iPhone running iOS 17 or later and Run. The target declares background audio and uses system Now Playing. With the car parked, start on the iPhone, lock it, then check the car’s Now Playing screen and buttons. The project has no dedicated CarPlay tile.
 
 ## Verification and scope
 
+The mock news source supplies typed editions with UTC hour, complete/available/expiry timing, source attribution and an offline audio fixture. The boundary scheduler selects eligible editions using an injectable clock; unavailable, incomplete, duplicate and stale news never stops music. Two repeated autumn local hours use distinct UTC slots. A future news adapter can supply the same normalized records without changing the scheduler.
+
 The sample demo ships longer bundled clips for listening. The [feasibility demo test report](UI-Test-Report.md) records the original demo checks.
 
 A signed build on the target iPhone and car is still needed to verify locked playback, interruptions and CarPlay controls. Live news and Cornwall coverage remain pilot milestones. The bundled music is original synthesis. The bundled speech clips use the installed macOS Daniel voice for this personal, non-commercial demo. [Apple macOS licence](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf#page=3)
+
+## Pull request checks and coverage
+
+Pull requests targeting `dev` and pushes to feature branches, `V1`, or `dev` run the core unit and integration tests, verify the signed Mac build and bundled audio, and run offline iPhone Simulator UI smoke tests. The PR summary reports SwiftPM production line coverage, Python coverage (including branches) and iOS app-target line coverage separately. Download `core-coverage` for the raw reports and `ios-test-results` for the simulator result bundle and app coverage. SwiftPM excludes the SwiftUI app and view; the simulator report includes them. Do not sum or average those percentages. The signed iPhone, lock screen, real CarPlay, and live provider checks are still manual.
+
+The Mac preview ZIP is attached to successful `V1` and `dev` push runs (not published or deployed). It is ad-hoc signed, not notarized, and not a production release.
+
+Local tests (full Xcode required for Swift Testing and the simulator):
+
+```sh
+swift test --package-path prototype --disable-xctest --enable-code-coverage
+python3 prototype/tools/swift-coverage.py "$(swift test --package-path prototype --show-codecov-path)"
+xcodebuild -project prototype/PersonalRadioPrototype.xcodeproj -scheme PersonalRadioPrototype -showdestinations
+```
+
+Select an installed iPhone in Xcode and choose Product → Test to run the UI suite. The initial non-regression floors are 84.5% for SwiftPM production lines and 82% for the Python tool report (statements and branches combined). Raise them as meaningful scenarios are covered. The UI report is tracked separately; smoke-test coverage is not an end-to-end threshold.
